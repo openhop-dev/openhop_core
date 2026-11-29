@@ -1,70 +1,139 @@
 """
 GPIO Pin Manager for Linux SBCs
-Manages GPIO pins abstraction using python-periphery or gpiod
-Works on Raspberry Pi, Orange Pi, Luckfox, and other Linux SBCs
+Manages GPIO pins abstraction using libgpiod's Linux GPIO character device
+interface. Works on Raspberry Pi, Orange Pi, Luckfox, and other Linux SBCs.
 """
 
 import glob
 import logging
-import os
 import sys
 import threading
 import time
 from typing import Callable, Dict, Optional
 
 try:
-    from periphery import GPIO, EdgeEvent
-
-    try:
-        # python-periphery's cdev2 backend asks for realtime event timestamps
-        # by default. Linux 5.10 Rockchip kernels reject that flag during edge
-        # requests, and openHop does not need IRQ timestamps.
-        # Resolve the module via the already-imported GPIO class to avoid
-        # hardcoding the internal submodule path.
-        import sys as _sys
-
-        _cdev_mod = _sys.modules.get(GPIO.__module__, None)
-        if _cdev_mod is not None and hasattr(_cdev_mod, "_GPIO_V2_LINE_FLAG_EVENT_CLOCK_REALTIME"):
-            _cdev_mod._GPIO_V2_LINE_FLAG_EVENT_CLOCK_REALTIME = 0
-        elif hasattr(GPIO, "_GPIO_V2_LINE_FLAG_EVENT_CLOCK_REALTIME"):
-            GPIO._GPIO_V2_LINE_FLAG_EVENT_CLOCK_REALTIME = 0
-    except (ImportError, AttributeError):
-        pass
-    PERIPHERY_AVAILABLE = True
-except ImportError:
-    # Mock GPIO classes for testing/non-hardware environments
-    PERIPHERY_AVAILABLE = False
-    GPIO = None
-    EdgeEvent = None
-
-# Optional libgpiod support
-try:
     import gpiod
+    from gpiod.line import Bias, Direction, Edge, Value
 
     GPIOD_AVAILABLE = True
 except Exception:
-    GPIOD_AVAILABLE = False
     gpiod = None
+    Bias = Direction = Edge = Value = None
+    GPIOD_AVAILABLE = False
 
 
 class GPIOImportError(ImportError):
-    """Raised when GPIO functionality is used without python-periphery or gpiod"""
+    """Raised when GPIO functionality is used without the gpiod library"""
 
     def __init__(self):
         super().__init__(
-            "\n\nError: python-periphery or gpiod library is required for GPIO management.\n"
+            "\n\nError: libgpiod (the 'gpiod' Python package) is required for GPIO management.\n"
             "━" * 60 + "\n"
             "This application requires GPIO hardware access which is only\n"
             "available on Linux-based systems (Raspberry Pi, Orange Pi, etc.)\n\n"
-            "Reason: python-periphery uses Linux kernel interfaces that\n"
-            "        don't exist on macOS or Windows.\n\n"
+            "Reason: libgpiod uses Linux kernel interfaces that don't exist\n"
+            "        on macOS or Windows.\n\n"
             "Solutions:\n"
+            "   • Install it with: pip install 'gpiod>=2.4.0'\n"
             "   • Run this application on a Linux SBC\n"
             "━" * 60
         )
 
 
 logger = logging.getLogger("GPIOPinManager")
+
+
+def _gpiod_bias(bias: Optional[str]):
+    """Translate python-periphery style bias names to libgpiod Bias values"""
+    if Bias is None:
+        return None
+    return {
+        "pull_up": Bias.PULL_UP,
+        "pull_down": Bias.PULL_DOWN,
+        "disabled": Bias.DISABLED,
+    }.get(bias)
+
+
+def _gpiod_edge(edge: Optional[str]):
+    """Translate python-periphery style edge names to libgpiod Edge values"""
+    if Edge is None:
+        return None
+    return {
+        "rising": Edge.RISING,
+        "falling": Edge.FALLING,
+        "both": Edge.BOTH,
+    }.get(edge)
+
+
+class GpiodGPIO:
+    """libgpiod-backed GPIO line.
+
+    Exposes the subset of the python-periphery ``GPIO`` API that
+    :class:`GPIOPinManager` relies on (``write``/``read``/``close``/
+    ``direction``) plus the compatibility no-ops ``poll``/``read_event``.
+    """
+
+    def __init__(self, chip_path, lineoffset, direction, bias=None, edge=None):
+        try:
+            self._chip = gpiod.Chip(chip_path)
+        except Exception as e:
+            raise FileNotFoundError(f"gpiod Chip '{chip_path}' not found: {e}") from e
+
+        self._offset = lineoffset
+        self.direction = direction
+        self._consumer = "openhop_core"
+        self._request = None
+
+        settings = {"direction": Direction.OUTPUT if direction == "out" else Direction.INPUT}
+        bias_value = _gpiod_bias(bias)
+        if bias_value is not None:
+            settings["bias"] = bias_value
+        edge_value = _gpiod_edge(edge)
+        if edge_value is not None:
+            settings["edge_detection"] = edge_value
+
+        try:
+            self._request = self._chip.request_lines(
+                {lineoffset: gpiod.LineSettings(**settings)},
+                consumer=self._consumer,
+            )
+        except Exception:
+            self._chip.close()
+            raise
+
+    def write(self, value: bool) -> None:
+        self._request.set_value(self._offset, Value.ACTIVE if value else Value.INACTIVE)
+
+    def read(self) -> bool:
+        return self._request.get_value(self._offset) == Value.ACTIVE
+
+    def close(self) -> None:
+        if self._request is not None:
+            try:
+                self._request.release()
+            except Exception:
+                pass
+            self._request = None
+        if self._chip is not None:
+            try:
+                self._chip.close()
+            except Exception:
+                pass
+            self._chip = None
+
+    def poll(self, timeout) -> bool:
+        # Hardware edge events are not used: the manager detects interrupts by
+        # polling for gpiod. Kept for interface compatibility.
+        return False
+
+    def read_event(self):
+        return None
+
+
+# Historical alias: the rest of the codebase (and external callers) instantiate
+# ``GPIO`` from this module. With python-periphery dropped it now refers to the
+# libgpiod wrapper.
+GPIO = GpiodGPIO
 
 
 class GPIOPinManager:
@@ -77,110 +146,23 @@ class GPIOPinManager:
         Args:
             gpio_chip: Path to GPIO chip device (default: /dev/gpiochip0)
                       Set to "auto" to auto-detect first available chip
-            backend: 'periphery', 'gpiod', or 'auto' to select backend
+            backend: kept for backwards compatibility; libgpiod is the only
+                     supported backend ("auto" and "gpiod" are accepted)
 
         Raises:
-            GPIOImportError: If python-periphery is not available
+            GPIOImportError: If libgpiod (the 'gpiod' package) is not available
         """
-        # Determine backend to use
-        self._backend = backend
-        if backend == "auto":
-            if PERIPHERY_AVAILABLE:
-                self._backend = "periphery"
-            elif GPIOD_AVAILABLE:
-                self._backend = "gpiod"
+        if not GPIOD_AVAILABLE:
+            raise GPIOImportError()
 
-                class GpiodGPIO:
-                    def __init__(self, chip_path, lineoffset, direction, bias=None, edge=None):
-                        # chip_path is like '/dev/gpiochip0' — use it directly
-                        try:
-                            self._chip = gpiod.Chip(chip_path)
-                        except Exception as e:
-                            raise FileNotFoundError(
-                                f"gpiod Chip '{chip_path}' not found: {e}"
-                            ) from e
-
-                        self._line = self._chip.get_line(lineoffset)
-                        self.direction = direction
-                        self._consumer = "openhop_core"
-
-                        # Request line for input or output using libgpiod v2 LineRequest,
-                        # if available.
-                        requested = False
-                        try:
-                            LineRequest = getattr(gpiod, "LineRequest", None)
-                            if LineRequest is not None:
-                                req = LineRequest()
-                                if hasattr(req, "consumer"):
-                                    req.consumer = self._consumer
-                                if hasattr(req, "request_type"):
-                                    req.request_type = (
-                                        getattr(gpiod, "LINE_REQ_DIR_OUT", None)
-                                        if direction == "out"
-                                        else getattr(gpiod, "LINE_REQ_DIR_IN", None)
-                                    )
-                                try:
-                                    self._line.request(req)
-                                    requested = True
-                                except Exception:
-                                    pass
-                        except Exception:
-                            pass
-
-                        if not requested:
-                            try:
-                                req_type = (
-                                    getattr(gpiod, "LINE_REQ_DIR_OUT", None)
-                                    if direction == "out"
-                                    else getattr(gpiod, "LINE_REQ_DIR_IN", None)
-                                )
-                                if req_type is None:
-                                    req_type = 1 if direction == "out" else 0
-                                try:
-                                    self._line.request(consumer=self._consumer, type=req_type)
-                                    requested = True
-                                except Exception:
-                                    # try request with older API
-                                    try:
-                                        self._line.request(req_type)
-                                        requested = True
-                                    except Exception:
-                                        requested = False
-                            except Exception:
-                                requested = False
-
-                        if not requested:
-                            raise RuntimeError(
-                                "Unsupported gpiod Python API on this system. "
-                                "Please install a compatible python-libgpiod (v2.4) "
-                                "or adjust the wrapper."
-                            )
-
-                    def write(self, value: bool):
-                        self._line.set_value(1 if value else 0)
-
-                    def read(self) -> bool:
-                        return bool(self._line.get_value())
-
-                    def close(self):
-                        try:
-                            self._line.release()
-                        except Exception:
-                            pass
-
-                    def poll(self, timeout):
-                        return False
-
-                    def read_event(self):
-                        return None
-
-                # Make the module-level GPIO name point to the wrapper so the rest of the
-                # code can instantiate it.
-                globals()["GPIO"] = GpiodGPIO
-            else:
-                raise GPIOImportError()
+        if backend not in ("auto", "gpiod"):
+            logger.warning(
+                "GPIO backend %r is no longer supported; using libgpiod instead", backend
+            )
+        self._backend = "gpiod"
 
         self._gpio_chip = self._resolve_gpio_chip(gpio_chip)
+        self._chip_line_counts: Dict[str, int] = {}
         self._pins: Dict[int, GPIO] = {}
         self._led_threads: Dict[int, threading.Thread] = {}  # Track active LED threads
         self._led_stop_events: Dict[int, threading.Event] = {}  # Stop events for LED threads
@@ -204,23 +186,62 @@ class GPIOPinManager:
                 return "/dev/gpiochip0"
         return gpio_chip
 
+    def _chip_num_lines(self, chip_path: str) -> int:
+        """Number of GPIO lines on *chip_path*, as reported by libgpiod.
+
+        The value is cached because it cannot change while the process runs.
+        """
+        if chip_path in self._chip_line_counts:
+            return self._chip_line_counts[chip_path]
+
+        num_lines = 0
+        try:
+            chip = gpiod.Chip(chip_path)
+            try:
+                num_lines = chip.get_info().num_lines
+            finally:
+                chip.close()
+        except Exception as e:
+            logger.debug("Could not read gpiochip info for %s: %s", chip_path, e)
+
+        self._chip_line_counts[chip_path] = num_lines
+        return num_lines
+
+    def _ordered_chip_line_counts(self):
+        """[(chip_path, num_lines), ...] for every /dev/gpiochip* device."""
+        return [(path, self._chip_num_lines(path)) for path in sorted(glob.glob("/dev/gpiochip*"))]
+
     def _gpio_ref_for_pin(self, pin_number: int):
         """
         Resolve a configured pin number to a gpiochip path and line offset.
 
-        Raspberry Pi style BCM numbers are line offsets on /dev/gpiochip0 and
-        continue to work as before. Luckfox/Rockchip documentation often uses
-        global GPIO numbers (bank * 32 + offset). When a configured pin is 32
-        or higher and the matching /dev/gpiochip<bank> exists, split it into
-        the banked character device expected by python-periphery/libgpiod.
+        Raspberry Pi style BCM numbers are line offsets on the default chip and
+        keep working as before. Larger global GPIO numbers (common in
+        Luckfox/Rockchip documentation) are mapped across the available chips
+        using the real per-chip line count reported by libgpiod's ``get_info``,
+        rather than assuming 32 lines per bank.
         """
-        if pin_number >= 32:
-            bank = pin_number // 32
-            line = pin_number % 32
-            chip = f"/dev/gpiochip{bank}"
-            if os.path.exists(chip):
-                logger.debug("Mapped global GPIO %s to %s line %s", pin_number, chip, line)
-                return chip, line
+        base_lines = self._chip_num_lines(self._gpio_chip)
+        if base_lines and 0 <= pin_number < base_lines:
+            return self._gpio_chip, pin_number
+
+        remaining = pin_number
+        for chip_path, num_lines in self._ordered_chip_line_counts():
+            if num_lines <= 0:
+                continue
+            if remaining < num_lines:
+                logger.debug(
+                    "Mapped global GPIO %s to %s line %s", pin_number, chip_path, remaining
+                )
+                return chip_path, remaining
+            remaining -= num_lines
+
+        logger.warning(
+            "GPIO %s falls outside all detected gpiochips; using %s line %s",
+            pin_number,
+            self._gpio_chip,
+            pin_number,
+        )
         return self._gpio_chip, pin_number
 
     def setup_output_pin(self, pin_number: int, initial_value: bool = False) -> bool:
@@ -308,25 +329,14 @@ class GPIOPinManager:
             # Determine bias setting
             bias = "pull_up" if pull_up else "default"
 
-            # Open GPIO pin as input with edge detection if callback provided
-            if callback:
-                # For gpiod backend, libgpiod does not provide the same edge API here
-                # so we open a plain input and use a polling thread to detect edges.
-                chip, line = self._gpio_ref_for_pin(pin_number)
-                if self._backend == "gpiod":
-                    gpio = GPIO(chip, line, "in", bias=bias)
-                    self._input_callbacks[pin_number] = callback
-                    # start polling-based detection
-                    self._start_polling_detection(pin_number)
-                else:
-                    gpio = GPIO(chip, line, "in", bias=bias, edge="rising")
-                    self._input_callbacks[pin_number] = callback
-                    self._start_edge_detection(pin_number)
-            else:
-                chip, line = self._gpio_ref_for_pin(pin_number)
-                gpio = GPIO(chip, line, "in", bias=bias)
-
+            # Open the pin as input. libgpiod edge events are not used here, so
+            # a plain input plus a polling thread handles interrupt callbacks.
+            chip, line = self._gpio_ref_for_pin(pin_number)
+            gpio = GPIO(chip, line, "in", bias=bias)
             self._pins[pin_number] = gpio
+            if callback:
+                self._input_callbacks[pin_number] = callback
+                self._start_polling_detection(pin_number)
 
             logger.debug(
                 f"Input pin {pin_number} configured "
@@ -397,20 +407,14 @@ class GPIOPinManager:
             # Determine bias setting
             bias = "pull_up" if pull_up else "default"
 
-            # Open GPIO pin as input with edge detection on rising edge or polling for gpiod
+            # Open the pin as input. gpiod edge events are not used, so a
+            # polling thread detects rising edges and fires the callback.
             chip, line = self._gpio_ref_for_pin(pin_number)
-            if self._backend == "gpiod":
-                gpio = GPIO(chip, line, "in", bias=bias)
-                self._pins[pin_number] = gpio
-                if callback:
-                    self._input_callbacks[pin_number] = callback
-                    self._start_polling_detection(pin_number)
-            else:
-                gpio = GPIO(chip, line, "in", bias=bias, edge="rising")
-                self._pins[pin_number] = gpio
-                if callback:
-                    self._input_callbacks[pin_number] = callback
-                    self._start_edge_detection(pin_number)
+            gpio = GPIO(chip, line, "in", bias=bias)
+            self._pins[pin_number] = gpio
+            if callback:
+                self._input_callbacks[pin_number] = callback
+                self._start_polling_detection(pin_number)
 
             logger.debug(
                 f"Interrupt pin {pin_number} configured "
@@ -450,26 +454,8 @@ class GPIOPinManager:
                 print("━" * 60)
                 sys.exit(1)
 
-    def _start_edge_detection(self, pin_number: int) -> None:
-        """Start hardware edge detection thread"""
-        stop_event = threading.Event()
-        self._edge_stop_events[pin_number] = stop_event
-
-        thread = threading.Thread(
-            target=self._monitor_edge_events,
-            args=(pin_number, stop_event),
-            daemon=True,
-            name=f"GPIO-Edge-{pin_number}",
-        )
-        thread.start()
-        self._edge_threads[pin_number] = thread
-        logger.debug(f"Edge detection thread started for pin {pin_number}")
-
     def _start_polling_detection(self, pin_number: int, interval: float = 0.02) -> None:
-        """Start a polling thread to detect rising edges for GPIO lines.
-
-        This is used with the gpiod backend.
-        """
+        """Start a polling thread to detect rising edges for GPIO lines."""
         stop_event = threading.Event()
         self._edge_stop_events[pin_number] = stop_event
 
@@ -526,33 +512,6 @@ class GPIOPinManager:
 
         except Exception as e:
             logger.error(f"Polling detection error for pin {pin_number}: {e}")
-
-    def _monitor_edge_events(self, pin_number: int, stop_event: threading.Event) -> None:
-        """Monitor hardware edge events using poll() for interrupts"""
-        try:
-            gpio = self._pins.get(pin_number)
-            if not gpio:
-                return
-
-            while not stop_event.is_set() and pin_number in self._pins:
-                try:
-                    # Wait for edge event (kernel blocks until interrupt)
-                    if gpio.poll(30.0) and not stop_event.is_set():
-                        # Consume event from kernel queue to prevent repeated triggers
-                        event: EdgeEvent = gpio.read_event()
-
-                        # Only process rising edges (kernel filters, but verify)
-                        if event.edge == "rising":
-                            callback = self._input_callbacks.get(pin_number)
-                            if callback:
-                                callback()
-
-                except Exception:
-                    if not stop_event.is_set():
-                        time.sleep(0.1)  # Brief pause on errors
-
-        except Exception as e:
-            logger.error(f"Edge detection error for pin {pin_number}: {e}")
 
     def set_pin_high(self, pin_number: int) -> bool:
         """Set output pin to HIGH"""
