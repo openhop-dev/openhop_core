@@ -253,6 +253,14 @@ async def test_short_malformed_name_keeps_replacement_decoding():
 
 
 @pytest.mark.asyncio
+async def test_malformed_byte_at_the_cut_keeps_replacement_decoding():
+    server, bridge, _ = _server()
+    raw = b"C" * 30 + b"\xc3\x00"  # a lone lead byte, not a split character
+    await server._cmd_add_update_contact(_contact_frame(bytes(range(1, 33)), raw))
+    assert bridge.add_update_contact.call_args.args[0].name == "C" * 30 + "\ufffd"
+
+
+@pytest.mark.asyncio
 async def test_app_name_split_emoji_keeps_the_preceding_bytes():
     server, bridge, _ = _server()
     raw = b"B" * 28 + "\U0001F600".encode()  # 4-byte emoji, cut after 3
@@ -303,34 +311,66 @@ async def test_teach_cancelled_before_it_runs_releases_its_cooldown():
     assert key not in teacher._last_taught
 
 
-@pytest.mark.asyncio
-async def test_cancelled_teach_releases_its_cooldown():
+def _teacher(injector=None):
     from openhop_core.node.handlers.return_path import ReturnPathTeacher
 
-    teacher = ReturnPathTeacher.__new__(ReturnPathTeacher)
-    teacher._last_taught = {b"k": 123.0}
+    teacher = ReturnPathTeacher(MagicMock(), LocalIdentity(), None)
+    teacher._injector = injector or AsyncMock()
+    teacher._shared_secret_for = lambda _k: b"s" * 32
+    return teacher
 
-    async def slow_settle(_s):
+
+async def _start_teach(teacher, key, settle_s=3.0):
+    return await teacher._teach(
+        contact_pubkey=key,
+        dest_hash=key[0],
+        embedded_path=b"",
+        embedded_len_byte=0,
+        out_path=b"",
+        out_path_len=0,
+        shared_secret=None,
+        reason="t",
+        settle_s=settle_s,
+    )
+
+
+@pytest.mark.asyncio
+async def test_teach_cancelled_while_settling_releases_its_cooldown():
+    teacher = _teacher()
+    key = bytes([4] * 32)
+    assert await _start_teach(teacher, key)
+    await asyncio.sleep(0)  # now inside the settle wait
+    teacher.cancel_pending()
+    await teacher.wait_for_pending()
+    assert key not in teacher._last_taught
+    teacher._injector.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_teach_cancelled_during_injection_keeps_its_cooldown():
+    started = asyncio.Event()
+
+    async def slow_inject(_pkt):
+        started.set()
         await asyncio.sleep(10)
 
-    teacher._settle = slow_settle
-    task = asyncio.ensure_future(
-        teacher._dispatch_teach(
-            key=b"k",
-            previous_cooldown=None,
-            dest_hash=1,
-            secret=b"s",
-            embedded_path=b"",
-            embedded_len_byte=0,
-            out_path=b"",
-            out_path_len=0,
-            reason="t",
-            hash_key=None,
-            settle_s=3.0,
-        )
-    )
+    teacher = _teacher(slow_inject)
+    key = bytes([5] * 32)
+    assert await _start_teach(teacher, key, settle_s=0.0)
+    await started.wait()
+    claim = teacher._last_taught[key]
+    teacher.cancel_pending()
+    await teacher.wait_for_pending()
+    assert teacher._last_taught[key] == claim  # whether it went out is unknown
+
+
+@pytest.mark.asyncio
+async def test_cancelled_teach_does_not_erase_a_newer_claim():
+    teacher = _teacher()
+    key = bytes([6] * 32)
+    assert await _start_teach(teacher, key)
     await asyncio.sleep(0)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert b"k" not in teacher._last_taught
+    teacher._last_taught[key] = 999.0  # a newer teach took the slot
+    teacher.cancel_pending()
+    await teacher.wait_for_pending()
+    assert teacher._last_taught[key] == 999.0

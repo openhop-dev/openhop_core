@@ -2182,6 +2182,38 @@ class TestProtocolRequestHandler:
         handler.get_clients_fn = lambda _h: [fresh]
         assert (await handler(build_req(5))).response is not None
 
+    @pytest.mark.asyncio
+    async def test_client_without_req_field_starts_at_zero_not_login_watermark(self):
+        handler, client, build_req = self._req_handler_with_client()
+        del client.last_req_timestamp
+        client.last_timestamp = 5000  # set by a login
+
+        assert (await handler(build_req(1000))).response is not None
+        assert client.last_req_timestamp == 1000
+        assert client.last_timestamp == 5000
+
+    @pytest.mark.asyncio
+    async def test_client_that_cannot_hold_a_watermark_is_refused(self):
+        handler, client, build_req = self._req_handler_with_client()
+
+        class ReadOnly:
+            __slots__ = (
+                "id",
+                "public_key",
+                "shared_secret",
+                "last_activity",
+                "out_path",
+                "out_path_len",
+            )
+
+            last_timestamp = property(lambda self: 0)
+
+        frozen = ReadOnly()
+        for name in ReadOnly.__slots__:
+            setattr(frozen, name, getattr(client, name))
+        handler.get_clients_fn = lambda _h: [frozen]
+        assert (await handler(build_req(1000))).response is None
+
     def test_unknown_replay_mode_is_refused(self):
         with pytest.raises(ValueError):
             ProtocolRequestHandler(self.local_identity, self.contacts, replay_mode="sensor")

@@ -25,6 +25,32 @@ from .frames import _cut_utf8, _encode_contact_fields
 logger = logging.getLogger("CompanionFrameServer")
 
 
+def _splits_a_character(field: bytes, cut: int) -> bool:
+    """Whether a valid UTF-8 character in ``field`` crosses byte ``cut``."""
+    start = cut
+    while start > 0 and cut - start < 3 and (field[start - 1] & 0xC0) == 0x80:
+        start -= 1
+    if start == 0:
+        return False
+    start -= 1
+    lead = field[start]
+    if lead >> 5 == 0b110:
+        width = 2
+    elif lead >> 4 == 0b1110:
+        width = 3
+    elif lead >> 3 == 0b11110:
+        width = 4
+    else:
+        return False
+    if start + width <= cut or start + width > len(field):
+        return False
+    try:
+        field[start : start + width].decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
 class _ContactCommandsMixin:
     """Contact-related _cmd_* handlers of :class:`CompanionFrameServer`."""
 
@@ -96,11 +122,12 @@ class _ContactCommandsMixin:
             name_raw = b"\x00" * CONTACT_NAME_SIZE
         # MeshCore 1.19 forces the last byte to NUL: the app is not trusted to
         # terminate the 32-byte field, so a name has at most 31 bytes.
-        name_raw = bytes(name_raw[: CONTACT_NAME_SIZE - 1])
-        if b"\x00" not in name_raw:
-            # A character split by that cut is dropped whole. Firmware keeps its
-            # leading bytes, which no app can display; decoding them would turn
-            # them into U+FFFD and change the bytes before the NUL instead.
+        field = bytes(name_raw)
+        name_raw = field[: CONTACT_NAME_SIZE - 1]
+        if b"\x00" not in name_raw and _splits_a_character(field, len(name_raw)):
+            # A valid character split by that cut is dropped whole. Firmware
+            # keeps its leading bytes, which no app can display; decoding them
+            # would turn them into U+FFFD and change the bytes before the NUL.
             name_raw = _cut_utf8(name_raw, len(name_raw))
         name = name_raw.split(b"\x00")[0].decode("utf-8", errors="replace")
         last_advert = 0

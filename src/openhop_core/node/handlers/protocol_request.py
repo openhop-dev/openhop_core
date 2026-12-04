@@ -182,6 +182,11 @@ class ProtocolRequestHandler:
             # Replay protection (onPeerDataRecv PAYLOAD_TYPE_REQ), on the REQ-only
             # watermark, so a captured REQ cannot be replayed. Enforced here in
             # the core handler, not left to app code.
+            if not self._prepare_watermark(client):
+                # Nowhere to keep a replay watermark: refuse rather than answer
+                # without replay protection.
+                self.log(f"REQ from 0x{src_hash:02X} refused: client cannot hold a watermark")
+                return HandlerResult.consumed()
             last_ts = self._get_last_req_ts(client)
             is_room = self.replay_mode == "room"
             if timestamp < last_ts or (not is_room and timestamp == last_ts):
@@ -267,6 +272,27 @@ class ProtocolRequestHandler:
             return identity.calc_shared_secret(self.local_identity.get_private_key())
 
         return None
+
+    @staticmethod
+    def _prepare_watermark(client) -> bool:
+        """Make sure ``client`` can hold a REQ watermark; False if it cannot.
+
+        A client without the 1.19 field gets it, starting at zero as a new
+        firmware slot does. One that cannot take it (a ``__slots__`` class)
+        keeps the shared pre-1.19 ``last_timestamp`` if that is writable.
+        """
+        if getattr(client, "last_req_timestamp", None) is not None:
+            return True
+        try:
+            client.last_req_timestamp = 0
+            return True
+        except (AttributeError, TypeError):
+            pass
+        try:
+            client.last_timestamp = getattr(client, "last_timestamp", 0) or 0
+            return True
+        except (AttributeError, TypeError):
+            return False
 
     def _get_last_req_ts(self, client) -> int:
         """Last accepted REQ timestamp for this client (0 if none).

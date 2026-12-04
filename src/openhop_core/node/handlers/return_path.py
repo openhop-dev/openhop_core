@@ -379,7 +379,10 @@ class ReturnPathTeacher:
         if self._pending_teaches:
             await asyncio.gather(*tuple(self._pending_teaches), return_exceptions=True)
 
-    def _restore_cooldown(self, key: bytes, previous: Optional[float]) -> None:
+    def _restore_cooldown(self, key: bytes, previous: Optional[float], claim: float) -> None:
+        """Give back a teach's cooldown claim, unless a newer teach replaced it."""
+        if self._last_taught.get(key) != claim:
+            return
         if previous is None:
             self._last_taught.pop(key, None)
         else:
@@ -852,6 +855,7 @@ class ReturnPathTeacher:
         previous = self._last_taught.get(key)
         claim = self._time()
         self._last_taught[key] = claim
+        state = {"injecting": False}
 
         # Firmware queues this send (sendDirect with a 3s delay) rather than
         # blocking. Awaiting it here would stall the RX path — the injector can
@@ -861,6 +865,8 @@ class ReturnPathTeacher:
             self._dispatch_teach(
                 key=key,
                 previous_cooldown=previous,
+                claim=claim,
+                state=state,
                 dest_hash=dest_hash,
                 secret=secret,
                 embedded_path=embedded_path,
@@ -876,10 +882,11 @@ class ReturnPathTeacher:
         task.add_done_callback(self._pending_teaches.discard)
 
         def _release_if_cancelled(t: "asyncio.Future") -> None:
-            # A task cancelled before it ever ran never reaches its own handler;
-            # release the claim here, unless a newer teach has replaced it.
-            if t.cancelled() and self._last_taught.get(key) == claim:
-                self._restore_cooldown(key, previous)
+            # Cancelled before the send began (including before the task ever
+            # ran): nothing went out, so give the claim back. Once the injector
+            # has the packet, whether it was sent is unknown; keep the claim.
+            if t.cancelled() and not state["injecting"]:
+                self._restore_cooldown(key, previous, claim)
 
         task.add_done_callback(_release_if_cancelled)
         return True
@@ -889,6 +896,8 @@ class ReturnPathTeacher:
         *,
         key: bytes,
         previous_cooldown: Optional[float],
+        claim: float,
+        state: dict,
         dest_hash: int,
         secret: bytes,
         embedded_path: bytes,
@@ -901,15 +910,12 @@ class ReturnPathTeacher:
     ) -> None:
         """Wait out the settle window, then build and transmit the best teach.
 
-        Rolls the cooldown back on any failure, or on cancellation before the
-        send, so the next trigger can retry.
+        Rolls the cooldown back on a failure, so the next trigger can retry;
+        the scheduler's done callback does the same for a cancellation before
+        the send. Either rollback yields to a newer claim.
         """
         if settle_s > 0.0:
-            try:
-                await self._settle(settle_s)
-            except asyncio.CancelledError:
-                self._restore_cooldown(key, previous_cooldown)
-                raise
+            await self._settle(settle_s)
 
         # Pick the best-received copy collected during the window. Falls back to
         # the seed passed in (the first-arrived copy) when nothing better was
@@ -937,9 +943,10 @@ class ReturnPathTeacher:
             # sends it DIRECT along the out_path we already hold for the peer.
             teach.header = (teach.header & ~PH_ROUTE_MASK) | ROUTE_TYPE_DIRECT
             teach.set_path(out_path, out_path_len)
+            state["injecting"] = True
             await self._injector(teach)
         except Exception as e:
-            self._restore_cooldown(key, previous_cooldown)
+            self._restore_cooldown(key, previous_cooldown, claim)
             self._log(f"[ReturnPath] Failed to send teach to 0x{dest_hash:02X}: {e}")
             return
 
