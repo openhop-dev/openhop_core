@@ -16,6 +16,20 @@ from typing import Any, Awaitable, Callable, Optional
 AckReceivedCallback = Callable[[int], "Awaitable[Optional[bool]] | Optional[bool]"]
 
 
+def accepts_keyword(callback: Callable[..., Any], name: str) -> bool:
+    """Whether ``callback`` declares a parameter called ``name``.
+
+    Only an explicit parameter counts: a ``**kwargs`` wrapper keeps the call
+    shape it had before the keyword existed.
+    """
+    try:
+        params = inspect.signature(callback).parameters
+    except (TypeError, ValueError):
+        return False
+    param = params.get(name)
+    return param is not None and param.kind in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY)
+
+
 async def invoke_maybe_awaitable(callback: Callable[..., Any], *args: Any) -> Any:
     """Call ``callback(*args)`` and await the result when it is awaitable.
 

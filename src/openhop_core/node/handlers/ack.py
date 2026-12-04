@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import functools
 from typing import Optional
 
 from ...protocol import Packet
 from ...protocol.constants import PAYLOAD_TYPE_ACK
 from ...protocol.packet_utils import PathUtils
-from ...util.callbacks import AckReceivedCallback, invoke_maybe_awaitable
+from ...util.callbacks import AckReceivedCallback, accepts_keyword, invoke_maybe_awaitable
 from .base import BaseHandler
 from .crypto_helpers import iter_decrypt_by_src_hash
 
@@ -55,7 +56,7 @@ class AckHandler(BaseHandler):
             # marked after the listener reports it.
             if self.dispatcher is not None and ack_crc in self.dispatcher._waiting_acks:
                 packet.mark_do_not_retransmit()
-            consumed = await self._notify_ack_received(ack_crc)
+            consumed = await self._notify_ack_received(ack_crc, packet)
             if consumed:
                 packet.mark_do_not_retransmit()
 
@@ -164,9 +165,17 @@ class AckHandler(BaseHandler):
 
         return None
 
-    async def _notify_ack_received(self, crc: int) -> Optional[bool]:
+    async def _notify_ack_received(
+        self, crc: int, packet: Optional[Packet] = None
+    ) -> Optional[bool]:
         """Notify the registered ACK callback; return its result (truthy when the ACK was
-        consumed/matched app-side, so the caller marks the packet do-not-retransmit)."""
-        if self._ack_received_callback:
-            return await invoke_maybe_awaitable(self._ack_received_callback, crc)
-        return None
+        consumed/matched app-side, so the caller marks the packet do-not-retransmit).
+
+        A callback that declares ``packet`` also gets the ACK packet, so a companion
+        can tell a flood-routed ACK (firmware handleReturnPathRetry) apart."""
+        cb = self._ack_received_callback
+        if not cb:
+            return None
+        if packet is not None and accepts_keyword(cb, "packet"):
+            return await invoke_maybe_awaitable(functools.partial(cb, packet=packet), crc)
+        return await invoke_maybe_awaitable(cb, crc)
