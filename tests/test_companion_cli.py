@@ -492,9 +492,8 @@ class TestCompanionRadioOwnedRadio:
         radio = MockRadio()
         comp = CompanionRadio(radio, LocalIdentity())
         comp.cli.handle("set radio 869.618,62.5,8,5")
-        with (
-            patch.object(comp, "_apply_staged_radio_params") as apply,
-            patch.object(comp.node, "start", AsyncMock()),
+        with patch.object(comp, "_apply_staged_radio_params") as apply, patch.object(
+            comp.node, "start", AsyncMock()
         ):
             try:
                 await comp.start()
@@ -876,9 +875,8 @@ class TestRemoteCLI:
         bridge, peer = _bridge_with_cli_contact(MockPacketInjector(), CONTACT_FLAG_REMOTE_CLI)
         bridge.send_text_message = AsyncMock()
 
-        with (
-            _NoDelay(),
-            patch("openhop_core.protocol.PacketBuilder._get_timestamp", return_value=1700000500),
+        with _NoDelay(), patch(
+            "openhop_core.protocol.PacketBuilder._get_timestamp", return_value=1700000500
         ):
             await bridge._handle_mesh_event(
                 MeshEvents.NEW_MESSAGE, _cli_command_event(peer, timestamp=1700000000)
@@ -904,9 +902,8 @@ class TestRemoteCLI:
         saved = PacketBuilder._last_unique_timestamp
         PacketBuilder._last_unique_timestamp = 0
         try:
-            with (
-                _NoDelay(),
-                patch("openhop_core.protocol.packet_builder.time.time", return_value=1700000000.0),
+            with _NoDelay(), patch(
+                "openhop_core.protocol.packet_builder.time.time", return_value=1700000000.0
             ):
                 await bridge._handle_mesh_event(
                     MeshEvents.NEW_MESSAGE, _cli_command_event(peer, timestamp=1700000000)
@@ -1053,7 +1050,9 @@ class TestContactFlags:
 class TestContactStoreEviction:
     def test_eviction_skips_favourites(self):
         store = ContactStore(max_contacts=2)
-        store.add(Contact(public_key=b"\x01" * 32, name="Old", adv_type=1, flags=0x01, lastmod=1))
+        store.add(
+            Contact(public_key=b"\x01" * 32, name="Old", adv_type=1, flags=0x01, lastmod=1)
+        )
         store.add(Contact(public_key=b"\x02" * 32, name="Newer", adv_type=1, lastmod=9))
 
         ok, overwritten = store.add_or_overwrite(
@@ -1066,7 +1065,9 @@ class TestContactStoreEviction:
     def test_a_full_store_of_favourites_refuses_the_new_contact(self):
         store = ContactStore(max_contacts=2)
         store.add(Contact(public_key=b"\x01" * 32, name="A", adv_type=1, flags=0x01, lastmod=1))
-        store.add(Contact(public_key=b"\x02" * 32, name="B", adv_type=1, flags=0x11, lastmod=2))
+        store.add(
+            Contact(public_key=b"\x02" * 32, name="B", adv_type=1, flags=0x11, lastmod=2)
+        )
 
         assert store.add_or_overwrite(
             Contact(public_key=b"\x03" * 32, name="C", adv_type=1, lastmod=50)
@@ -1960,7 +1961,7 @@ class TestRemoteCLIRouting:
             await bridge._handle_mesh_event(MeshEvents.NEW_MESSAGE, _cli_command_event(peer))
             await _drain_background_tasks(bridge)
 
-        ((pkt, _),) = injector.calls
+        (pkt, _), = injector.calls
         assert pkt.is_route_direct() is True
         assert not pkt.has_transport_codes()
         assert bytes(pkt.path) == b"\xaa\xbb\xcc"
@@ -1977,7 +1978,7 @@ class TestRemoteCLIRouting:
             await bridge._handle_mesh_event(MeshEvents.NEW_MESSAGE, _cli_command_event(peer))
             await _drain_background_tasks(bridge)
 
-        ((pkt, _),) = injector.calls
+        (pkt, _), = injector.calls
         assert pkt.is_route_flood() is True
         assert pkt.has_transport_codes() is False
         assert pkt.transport_codes == [0, 0]
@@ -2001,7 +2002,7 @@ class TestRemoteCLIRouting:
             await bridge._handle_mesh_event(MeshEvents.NEW_MESSAGE, _cli_command_event(peer))
             await _drain_background_tasks(bridge)
 
-        ((pkt, _),) = injector.calls
+        (pkt, _), = injector.calls
         assert pkt.is_route_flood() is True
         assert pkt.has_transport_codes() is True
         assert pkt.transport_codes[0] == _scope_transport_code(scope_key, pkt)
@@ -2024,7 +2025,7 @@ class TestRemoteCLIRouting:
             await bridge._handle_mesh_event(MeshEvents.NEW_MESSAGE, _cli_command_event(peer))
             await _drain_background_tasks(bridge)
 
-        ((pkt, _),) = injector.calls
+        (pkt, _), = injector.calls
         assert pkt.transport_codes[0] == _scope_transport_code(send_key, pkt)
         assert pkt.transport_codes[0] != _scope_transport_code(default_key, pkt)
 
@@ -2078,7 +2079,7 @@ class TestRemoteCLIRouting:
             await bridge._handle_mesh_event(MeshEvents.NEW_MESSAGE, _cli_command_event(peer))
             await _drain_background_tasks(bridge)
 
-        ((pkt, _),) = injector.calls
+        (pkt, _), = injector.calls
         plaintext = _decrypt_txt_msg(bridge, peer, pkt)
         assert plaintext[5:].rstrip(b"\x00") == b"A" * 160
 
@@ -2234,11 +2235,9 @@ class TestBridgeHasNoRadioControl:
         settings save can continue, but change nothing (commands_device.py)."""
         bridge, host, snapshot, stored = self._bridge()
         server, frames = _capture_server(bridge)
-        with (
-            patch.object(bridge, "set_radio_params") as set_radio,
-            patch.object(bridge, "set_tx_power") as set_tx,
-            patch.object(bridge, "set_client_repeat") as set_repeat,
-        ):
+        with patch.object(bridge, "set_radio_params") as set_radio, patch.object(
+            bridge, "set_tx_power"
+        ) as set_tx, patch.object(bridge, "set_client_repeat") as set_repeat:
             await server._handle_cmd(
                 bytes([CMD_SET_RADIO_PARAMS])
                 + struct.pack("<IIBB", 915000, 250000, 10, 5)
@@ -2321,10 +2320,9 @@ class TestReboot:
         bridge = _make_bridge()
         bridge.set_flood_scope(bytes(range(1, 17)))
         bridge.set_flood_unscoped()
-        with (
-            patch.object(bridge, "_load_prefs") as load,
-            patch.object(bridge, "_apply_prefs_to_runtime") as apply,
-        ):
+        with patch.object(bridge, "_load_prefs") as load, patch.object(
+            bridge, "_apply_prefs_to_runtime"
+        ) as apply:
             bridge.reload_settings()
         load.assert_called_once()
         apply.assert_called_once()
@@ -2429,9 +2427,8 @@ class TestReboot:
         server._setup_push_callbacks()
         writer = _FakeWriter()
         server._client_writer = writer
-        with (
-            patch.object(bridge, hook, side_effect=RuntimeError("sqlite is locked")),
-            patch.object(server, "_save_contacts", AsyncMock()),
+        with patch.object(bridge, hook, side_effect=RuntimeError("sqlite is locked")), patch.object(
+            server, "_save_contacts", AsyncMock()
         ):
             await server._handle_cmd(bytes([CMD_REBOOT]) + b"reboot")
             await server._handle_cmd(bytes([CMD_RUN_CLI_COMMAND]) + b"reboot")
@@ -2519,10 +2516,9 @@ class TestReboot:
         server._setup_push_callbacks()
         writer = _FakeWriter()
         server._client_writer = writer
-        with (
-            patch.object(bridge, "reload_settings") as reload,
-            patch.object(server, "_save_contacts", AsyncMock()) as save,
-        ):
+        with patch.object(bridge, "reload_settings") as reload, patch.object(
+            server, "_save_contacts", AsyncMock()
+        ) as save:
             await server._handle_cmd(bytes([CMD_REBOOT]) + b"reboot")
             await _drain_background_tasks(bridge)
 

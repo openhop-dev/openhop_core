@@ -3903,7 +3903,10 @@ def _probe_payload(reserved=bytes(OPENHOP_SCOPE_PROBE_RESERVED_LEN)):
 
 def _scoped_payload(channel_idx=1, timestamp=1234, key=_EXT_KEY, text=b"hello"):
     return (
-        bytes([OPENHOP_CHANNEL_TXT_SCOPED, channel_idx]) + struct.pack("<I", timestamp) + key + text
+        bytes([OPENHOP_CHANNEL_TXT_SCOPED, channel_idx])
+        + struct.pack("<I", timestamp)
+        + key
+        + text
     )
 
 
@@ -3913,7 +3916,9 @@ async def test_openhop_scope_probe_returns_contract_marker_and_pubkey():
 
     await server._cmd_send_channel_txt_msg(_probe_payload())
 
-    assert frames == [bytes([RESP_CODE_OPENHOP_EXTENSION]) + OPENHOP_EXTENSION_MARKER + _EXT_PUBKEY]
+    assert frames == [
+        bytes([RESP_CODE_OPENHOP_EXTENSION]) + OPENHOP_EXTENSION_MARKER + _EXT_PUBKEY
+    ]
     assert len(frames[0]) == 1 + 6 + PUB_KEY_SIZE
 
 
