@@ -325,9 +325,13 @@ class ProtocolRequestHandler:
                 payload = handler(client, timestamp, req_data, packet=packet)
             else:
                 payload = handler(client, timestamp, req_data)
-            if payload is not None:
-                response.extend(payload)
-                return bytes(response)
+            if payload is None:
+                # A registered handler's "no reply" is final: it must not fall
+                # through to a default (simple_room_server answers KEEP_ALIVE
+                # with an ACK of its own, never a RESPONSE).
+                return None
+            response.extend(payload)
+            return bytes(response)
 
         # Default handlers
         if req_type == REQ_TYPE_KEEP_ALIVE:

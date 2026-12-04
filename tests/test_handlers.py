@@ -2166,6 +2166,24 @@ class TestProtocolRequestHandler:
         assert r.response is not None
         assert seen == [pkt]
 
+    @pytest.mark.asyncio
+    async def test_registered_handler_none_is_final_even_for_keep_alive(self):
+        """A registered handler that answers None suppresses the default reply."""
+        from openhop_core.node.handlers.protocol_request import REQ_TYPE_KEEP_ALIVE
+
+        handler = ProtocolRequestHandler(
+            self.local_identity,
+            self.contacts,
+            request_handlers={REQ_TYPE_KEEP_ALIVE: lambda c, ts, d: None},
+            log_fn=self.log_fn,
+        )
+        assert await handler._handle_request(object(), 7, REQ_TYPE_KEEP_ALIVE, b"") is None
+
+        default = ProtocolRequestHandler(self.local_identity, self.contacts, log_fn=self.log_fn)
+        assert await default._handle_request(object(), 7, REQ_TYPE_KEEP_ALIVE, b"") == (
+            b"\x07\x00\x00\x00"
+        )
+
     def test_flood_req_returns_path_packet(self):
         """REQ via flood → path-return PATH packet (firmware createPathReturn + sendFlood)."""
         peer_identity = LocalIdentity()
