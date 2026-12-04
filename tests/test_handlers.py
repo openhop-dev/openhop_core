@@ -1966,7 +1966,7 @@ class TestProtocolRequestHandler:
         assert result.authenticated is False
 
     def _req_handler_with_client(self, request_handlers=None):
-        """Build a handler wired to one ACL-style client that shares last_timestamp."""
+        """Build a handler wired to one ACL-style client with both watermarks."""
         from openhop_core.node.handlers.protocol_request import REQ_TYPE_GET_STATUS
         from openhop_core.protocol.identity import Identity
 
@@ -1983,6 +1983,7 @@ class TestProtocolRequestHandler:
         client.public_key = peer.get_public_key()
         client.shared_secret = secret
         client.last_timestamp = 0
+        client.last_req_timestamp = 0
         client.last_activity = 0
         client.out_path = b""
         client.out_path_len = -1
@@ -2021,23 +2022,23 @@ class TestProtocolRequestHandler:
         r1 = await handler(build_req(1000))
         assert r1.authenticated is True
         assert r1.response is not None
-        assert client.last_timestamp == 1000
+        assert client.last_req_timestamp == 1000
 
         # Exact replay: rejected, no response, watermark unchanged.
         r2 = await handler(build_req(1000))
         assert r2.authenticated is True
         assert r2.response is None
-        assert client.last_timestamp == 1000
+        assert client.last_req_timestamp == 1000
 
         # Older timestamp: rejected.
         r3 = await handler(build_req(999))
         assert r3.response is None
-        assert client.last_timestamp == 1000
+        assert client.last_req_timestamp == 1000
 
         # Strictly newer: accepted, watermark advances.
         r4 = await handler(build_req(1001))
         assert r4.response is not None
-        assert client.last_timestamp == 1001
+        assert client.last_req_timestamp == 1001
 
     @pytest.mark.asyncio
     async def test_req_invalid_command_does_not_advance_watermark(self):
@@ -2047,11 +2048,11 @@ class TestProtocolRequestHandler:
 
         r = await handler(build_req(1000, req_type=0x99))  # no handler for 0x99
         assert r.response is None
-        assert client.last_timestamp == 0
+        assert client.last_req_timestamp == 0
 
         r = await handler(build_req(500))  # default req_type has a handler
         assert r.response is not None
-        assert client.last_timestamp == 500
+        assert client.last_req_timestamp == 500
 
     @pytest.mark.asyncio
     async def test_direct_req_flood_fallback_accumulates_at_request_hash_width(self):
@@ -2101,12 +2102,69 @@ class TestProtocolRequestHandler:
         already-validated) timestamp must not regress it."""
         handler, client, _ = self._req_handler_with_client()
 
-        client.last_timestamp = 2000
+        client.last_req_timestamp = 2000
         handler._advance_client_watermark(client, 1500)
-        assert client.last_timestamp == 2000
+        assert client.last_req_timestamp == 2000
 
         handler._advance_client_watermark(client, 2500)
-        assert client.last_timestamp == 2500
+        assert client.last_req_timestamp == 2500
+
+    @pytest.mark.asyncio
+    async def test_req_watermark_is_separate_from_login_watermark(self):
+        """MeshCore 1.19 ClientInfo::last_req_timestamp: a REQ neither reads nor
+        moves the login/text ``last_timestamp``."""
+        handler, client, build_req = self._req_handler_with_client()
+        client.last_timestamp = 5000  # e.g. set by a login
+
+        r = await handler(build_req(1000))
+        assert r.response is not None
+        assert client.last_timestamp == 5000
+        assert client.last_req_timestamp == 1000
+
+    @pytest.mark.asyncio
+    async def test_room_mode_accepts_equal_and_advances_before_dispatch(self):
+        """simple_room_server: ``ts < last_req`` is a replay; otherwise the
+        watermark and activity move before handling, even with no reply."""
+        handler, client, build_req = self._req_handler_with_client()
+        handler.replay_mode = "room"
+        accepted = []
+        handler.on_request_accepted = lambda c, ts: accepted.append(ts)
+
+        r = await handler(build_req(1000, req_type=0x99))  # no handler, no reply
+        assert r.response is None
+        assert client.last_req_timestamp == 1000
+        assert accepted == [1000]
+
+        r = await handler(build_req(1000))  # equal timestamp is accepted
+        assert r.response is not None
+        assert accepted == [1000, 1000]
+
+        r = await handler(build_req(999))  # older is a replay
+        assert r.response is None
+        assert accepted == [1000, 1000]
+        assert client.last_req_timestamp == 1000
+
+    def test_unknown_replay_mode_is_refused(self):
+        with pytest.raises(ValueError):
+            ProtocolRequestHandler(self.local_identity, self.contacts, replay_mode="sensor")
+
+    @pytest.mark.asyncio
+    async def test_handler_declaring_packet_receives_it(self):
+        from openhop_core.node.handlers.protocol_request import REQ_TYPE_GET_STATUS
+
+        seen = []
+
+        def with_packet(client, ts, data, packet=None):
+            seen.append(packet)
+            return b"\x01"
+
+        handler, _client, build_req = self._req_handler_with_client(
+            request_handlers={REQ_TYPE_GET_STATUS: with_packet}
+        )
+        pkt = build_req(1000)
+        r = await handler(pkt)
+        assert r.response is not None
+        assert seen == [pkt]
 
     def test_flood_req_returns_path_packet(self):
         """REQ via flood → path-return PATH packet (firmware createPathReturn + sendFlood)."""

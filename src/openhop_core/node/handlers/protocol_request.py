@@ -4,6 +4,7 @@ Protocol request handler for authenticated client requests.
 Handles REQ packets and sends RESPONSE packets with requested data.
 """
 
+import inspect
 import struct
 import time
 from typing import Callable, Optional
@@ -52,6 +53,8 @@ class ProtocolRequestHandler:
         get_clients_fn: Optional[Callable] = None,
         request_handlers: Optional[dict] = None,
         log_fn: Optional[Callable] = None,
+        replay_mode: str = "repeater",
+        on_request_accepted: Optional[Callable] = None,
     ):
         """
         Initialize protocol request handler.
@@ -62,13 +65,32 @@ class ProtocolRequestHandler:
             get_client_fn: Optional function to get client info by hash
             request_handlers: Dict mapping request type codes to handler functions
             log_fn: Optional logging function
+            replay_mode: ``"repeater"`` (simple_repeater) or ``"room"``
+                (simple_room_server). Both keep a REQ-only watermark,
+                ``client.last_req_timestamp`` (MeshCore 1.19), separate from the
+                login/text ``last_timestamp``. A repeater accepts a strictly
+                newer timestamp and advances the watermark only after a request
+                that produced a reply. A room accepts an equal or newer one and
+                advances it, with ``last_activity``, before dispatch, whether or
+                not a reply follows.
+            on_request_accepted: Optional ``fn(client, timestamp)`` run when a
+                room request passes the replay check, before dispatch (firmware
+                resets the client's push state there).
+
+        A request handler that declares a ``packet`` parameter is called with
+        the received packet as ``packet=``, so it can read the receive scope
+        recorded by ``capture_recv_region`` (``_recv_region_entry``).
         """
+        if replay_mode not in ("repeater", "room"):
+            raise ValueError(f"unknown replay_mode {replay_mode!r}")
         self.local_identity = local_identity
         self.contacts = contacts
         self.get_client_fn = get_client_fn
         self.get_clients_fn = get_clients_fn
         self.request_handlers = request_handlers or {}
         self.log = log_fn if log_fn else lambda msg: None
+        self.replay_mode = replay_mode
+        self.on_request_accepted = on_request_accepted
 
     async def __call__(self, packet) -> HandlerResult:
         """
@@ -157,27 +179,40 @@ class ProtocolRequestHandler:
 
             self.log(f"REQ type=0x{req_type:02X}, timestamp={timestamp}")
 
-            # Replay protection (simple_repeater onPeerDataRecv PAYLOAD_TYPE_REQ):
-            # accept only a strictly newer timestamp than the last accepted request
-            # from this authenticated client, so a captured admin REQ cannot be
-            # replayed. Enforced here in the core handler, not left to app code.
+            # Replay protection (onPeerDataRecv PAYLOAD_TYPE_REQ), on the REQ-only
+            # watermark, so a captured REQ cannot be replayed. Enforced here in
+            # the core handler, not left to app code.
             last_ts = self._get_last_req_ts(client)
-            if timestamp <= last_ts:
+            is_room = self.replay_mode == "room"
+            if timestamp < last_ts or (not is_room and timestamp == last_ts):
                 self.log(
                     f"Possible REQ replay from 0x{src_hash:02X}: "
-                    f"timestamp={timestamp} <= last={last_ts}"
+                    f"timestamp={timestamp}, last={last_ts}"
                 )
                 return HandlerResult.consumed()
 
-            # Handle request
-            response_data = await self._handle_request(client, timestamp, req_type, req_data)
+            if is_room:
+                # simple_room_server: the watermark and activity move before the
+                # request is handled, and stay moved if it yields no reply.
+                self._advance_client_watermark(client, timestamp)
+                if self.on_request_accepted is not None:
+                    try:
+                        self.on_request_accepted(client, timestamp)
+                    except Exception as hook_err:
+                        self.log(f"on_request_accepted failed: {hook_err}")
 
-            # Firmware advances last_timestamp only after a valid command (reply_len > 0):
-            # an unhandled/invalid request must not move the replay watermark.
+            # Handle request
+            response_data = await self._handle_request(
+                client, timestamp, req_type, req_data, packet=packet
+            )
+
+            # simple_repeater advances the watermark only after a valid command
+            # (reply_len > 0): an unhandled request must not move it.
             if not response_data:
                 return HandlerResult.consumed()
 
-            self._advance_client_watermark(client, timestamp)
+            if not is_room:
+                self._advance_client_watermark(client, timestamp)
             return HandlerResult.consumed(
                 self._build_response(packet, client, response_data, shared_secret)
             )
@@ -236,10 +271,11 @@ class ProtocolRequestHandler:
     def _get_last_req_ts(self, client) -> int:
         """Last accepted REQ timestamp for this client (0 if none).
 
-        Reads the client's own ``last_timestamp`` (firmware
-        ``client->last_timestamp``) so REQ shares the login/ACL replay watermark.
+        MeshCore 1.19 keeps it apart from the login/text watermark
+        (``ClientInfo::last_req_timestamp``): zero for a new or reloaded entry,
+        and untouched by a later login.
         """
-        ts = getattr(client, "last_timestamp", 0)
+        ts = getattr(client, "last_req_timestamp", 0)
         try:
             return int(ts) if ts is not None else 0
         except (TypeError, ValueError):
@@ -251,13 +287,22 @@ class ProtocolRequestHandler:
             # Monotonic: the watermark must never move backwards, even if
             # another accepted request advanced it between our replay check
             # and this write.
-            client.last_timestamp = max(self._get_last_req_ts(client), timestamp)
+            client.last_req_timestamp = max(self._get_last_req_ts(client), timestamp)
             if hasattr(client, "last_activity"):
                 client.last_activity = int(time.time())
         except Exception:
             pass
 
-    async def _handle_request(self, client, timestamp: int, req_type: int, req_data: bytes):
+    @staticmethod
+    def _wants_packet(handler) -> bool:
+        try:
+            return "packet" in inspect.signature(handler).parameters
+        except (TypeError, ValueError):
+            return False
+
+    async def _handle_request(
+        self, client, timestamp: int, req_type: int, req_data: bytes, packet=None
+    ):
         """
         Handle request and generate response.
 
@@ -276,7 +321,10 @@ class ProtocolRequestHandler:
         # Check if we have a handler for this request type
         if req_type in self.request_handlers:
             handler = self.request_handlers[req_type]
-            payload = handler(client, timestamp, req_data)
+            if self._wants_packet(handler):
+                payload = handler(client, timestamp, req_data, packet=packet)
+            else:
+                payload = handler(client, timestamp, req_data)
             if payload is not None:
                 response.extend(payload)
                 return bytes(response)
