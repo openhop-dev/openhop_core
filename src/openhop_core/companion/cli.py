@@ -387,13 +387,16 @@ class CompanionCLI:
             return self.version_text
 
         if command == "get tz.offset":
-            return f"> {c.get_self_info().tz_offset}"
+            tz = float(c.get_self_info().tz_offset or 0)
+            # MeshCore 1.19 keeps a float: two decimals only for an odd number
+            # of quarter hours (5.75 -> "5.75", 5.5 -> "5.5", 3 -> "3.0").
+            q = tz * 4
+            quarter = q == int(q) and int(q) & 1
+            return f"> {tz:.2f}" if quarter else f"> {tz:.1f}"
         if command.startswith("set tz.offset "):
-            value = _atof(command[14:]) or 0.0
-            # Firmware converts to int8_t, which is undefined outside its range;
-            # anything not finite or out of range is refused.
-            tz = int(value) if math.isfinite(value) else 99
-            if tz < -12 or tz > 14:
+            tz = _atof(command[14:]) or 0.0
+            # Refuse what is not finite as well as what is out of range.
+            if not math.isfinite(tz) or tz < -12 or tz > 14:
                 return "Error, must be from -12 to +14"
             c.set_tz_offset(tz)
             return "OK"

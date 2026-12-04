@@ -3902,10 +3902,7 @@ def _probe_payload(reserved=bytes(OPENHOP_SCOPE_PROBE_RESERVED_LEN)):
 
 def _scoped_payload(channel_idx=1, timestamp=1234, key=_EXT_KEY, text=b"hello"):
     return (
-        bytes([OPENHOP_CHANNEL_TXT_SCOPED, channel_idx])
-        + struct.pack("<I", timestamp)
-        + key
-        + text
+        bytes([OPENHOP_CHANNEL_TXT_SCOPED, channel_idx]) + struct.pack("<I", timestamp) + key + text
     )
 
 
@@ -3915,9 +3912,7 @@ async def test_openhop_scope_probe_returns_contract_marker_and_pubkey():
 
     await server._cmd_send_channel_txt_msg(_probe_payload())
 
-    assert frames == [
-        bytes([RESP_CODE_OPENHOP_EXTENSION]) + OPENHOP_EXTENSION_MARKER + _EXT_PUBKEY
-    ]
+    assert frames == [bytes([RESP_CODE_OPENHOP_EXTENSION]) + OPENHOP_EXTENSION_MARKER + _EXT_PUBKEY]
     assert len(frames[0]) == 1 + 6 + PUB_KEY_SIZE
 
 
@@ -3925,11 +3920,10 @@ async def test_openhop_scope_probe_returns_contract_marker_and_pubkey():
 @pytest.mark.parametrize(
     "payload",
     [
-        bytes([OPENHOP_CHANNEL_SCOPE_PROBE]) + bytes(4),  # short: caught by len < 6
         bytes([OPENHOP_CHANNEL_SCOPE_PROBE]) + bytes(6),  # long
         bytes([OPENHOP_CHANNEL_SCOPE_PROBE]) + b"\x00\x01\x00\x00\x00",  # reserved not zero
     ],
-    ids=["short", "long", "dirty-reserved"],
+    ids=["long", "dirty-reserved"],
 )
 async def test_openhop_scope_probe_malformed_is_illegal_arg(payload):
     server, frames, bridge = _ext_server()
@@ -3937,6 +3931,23 @@ async def test_openhop_scope_probe_malformed_is_illegal_arg(payload):
     await server._cmd_send_channel_txt_msg(payload)
 
     assert frames == [bytes([RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG])]
+    bridge.send_channel_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [b"", bytes([0]) + bytes(4), bytes([OPENHOP_CHANNEL_SCOPE_PROBE]) + bytes(4)],
+    ids=["empty", "plain-short", "probe-short"],
+)
+async def test_short_channel_send_is_unsupported_like_firmware(payload):
+    """MeshCore 1.19 needs len >= 7 for CMD_SEND_CHANNEL_TXT_MSG; a shorter
+    frame falls through to ERR_CODE_UNSUPPORTED_CMD, whatever its subtype."""
+    server, frames, bridge = _ext_server()
+
+    await server._cmd_send_channel_txt_msg(payload)
+
+    assert frames == [bytes([RESP_CODE_ERR, ERR_CODE_UNSUPPORTED_CMD])]
     bridge.send_channel_message.assert_not_awaited()
 
 
