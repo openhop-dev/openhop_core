@@ -85,3 +85,33 @@ async def test_pre_tx_drain_applies_the_same_rule(radio, crc_on, delivered):
     assert received == ([b"abc"] if delivered else [])
     assert radio.crc_error_count == before + (0 if delivered else 1)
     assert radio._pending_rx_irq_status == 0
+
+
+@pytest.mark.parametrize("crc_on", [True, False])
+async def test_drain_then_rx_task_handles_the_event_once(radio, crc_on):
+    """The interrupt latches the event and wakes the RX task; a pre-TX drain
+    consumes it first. The RX task must not count or deliver it again from its
+    fallback status (firmware counts a rejected receive once)."""
+    _header_crc(radio, crc_on)
+    received = []
+    radio.set_rx_callback(received.append)
+    radio._pending_rx_irq_status = IRQ_RX_DONE
+    radio._last_irq_status = IRQ_RX_DONE
+    radio._rx_done_event.set()
+    radio.lora.getRxBufferStatus.return_value = (3, 0x80)
+    radio.lora.readBuffer.return_value = list(b"abc")
+    before = radio.crc_error_count
+
+    await radio._drain_pending_rx_irq_before_buffer_reuse()
+    radio._rx_done_event.set()  # a wake-up that raced the drain
+    task = asyncio.get_running_loop().create_task(radio._rx_irq_background_task())
+    await asyncio.sleep(0.1)
+    radio._initialized = False
+    task.cancel()
+    try:
+        await task
+    except (asyncio.CancelledError, Exception):
+        pass
+
+    assert received == ([b"abc"] if crc_on else [])
+    assert radio.crc_error_count == before + (0 if crc_on else 1)

@@ -566,8 +566,15 @@ class SX1262Radio(LoRaRadio):
                 if pending_irq & self.lora.IRQ_HEADER_ERR:
                     logger.debug("[RX] Drained pending HEADER_ERR before TX/CAD")
             finally:
-                # Clear only after the latched IRQ state has been consumed.
+                # Clear only after the latched IRQ state has been consumed. The
+                # RX task may already have been woken for this same event: take
+                # the terminal bits out of its fallback status and clear the
+                # wake-up too, so the event is counted and delivered once.
                 self._pending_rx_irq_status = 0
+                self._last_irq_status &= ~(
+                    self.lora.IRQ_RX_DONE | self.lora.IRQ_CRC_ERR | self.lora.IRQ_HEADER_ERR
+                )
+                self._rx_done_event.clear()
 
         if callback_packet_data is not None:
             if self.rx_callback:
