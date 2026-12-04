@@ -234,9 +234,13 @@ class ProtocolResponseHandler:
             self._pending_reciprocals.difference_update(pending)
 
     def cancel_pending_reciprocals(self) -> None:
-        """Cancel reciprocal PATH transmissions that have not completed."""
+        """Cancel reciprocal PATH transmissions and return-path teaches that
+        have not completed."""
         for task in tuple(self._pending_reciprocals):
             task.cancel()
+        teacher = getattr(self, "return_path_teacher", None)
+        if teacher is not None:
+            teacher.cancel_pending()
 
     @staticmethod
     def payload_type() -> int:
@@ -868,7 +872,9 @@ class ProtocolResponseHandler:
             # Include raw bytes after the 4-byte tag so callers can forward
             # the binary RepeaterStats struct to companion apps verbatim.
             # Pad to 56 bytes if shorter (companion app expects full struct).
-            raw_bytes_after_tag = bytes(stats_data[:56])
+            # A room server's ServerStats is 52 bytes; the bytes after it are
+            # padding, not fields.
+            raw_bytes_after_tag = bytes(stats_data[: 52 if room else 56])
 
             return {
                 "raw": raw_stats,

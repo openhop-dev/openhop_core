@@ -25,6 +25,7 @@ def test_room_status_reads_posted_counts():
     assert parsed["n_posted"] == 7 and parsed["n_post_push"] == 9
     assert "n_recv_errors" not in parsed and "total_rx_air_time_secs" not in parsed
     assert "Posts: 7/Push: 9" in text
+    assert len(parsed["raw_bytes"]) == 52
 
 
 def test_repeater_status_layout_is_unchanged():
@@ -35,6 +36,7 @@ def test_repeater_status_layout_is_unchanged():
     assert ok
     assert parsed["total_rx_air_time_secs"] == 99 and parsed["n_recv_errors"] == 5
     assert "n_posted" not in parsed
+    assert len(parsed["raw_bytes"]) == 56
 
 
 def test_unknown_peer_defaults_to_repeater_layout():

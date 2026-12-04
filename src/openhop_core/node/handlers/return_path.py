@@ -379,6 +379,11 @@ class ReturnPathTeacher:
         if self._pending_teaches:
             await asyncio.gather(*tuple(self._pending_teaches), return_exceptions=True)
 
+    def cancel_pending(self) -> None:
+        """Cancel teaches still waiting out their settle delay (shutdown)."""
+        for task in tuple(self._pending_teaches):
+            task.cancel()
+
     @property
     def enabled(self) -> bool:
         """True when a transmit path has been wired up."""

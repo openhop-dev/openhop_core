@@ -56,11 +56,6 @@ from .timing import (
 logger = logging.getLogger("CompanionBase")
 
 
-def _log_teach_failure(task: "asyncio.Future") -> None:
-    if not task.cancelled() and task.exception() is not None:
-        logger.warning("Return-path retry after a flood ACK failed: %s", task.exception())
-
-
 # Frame-server clients own login retry timing from the timeout in RESP_CODE_SENT.
 # Keep one authenticated-response waiter alive across those retries so a slow
 # flood reply can still complete login. This is deliberately longer than one
@@ -1759,18 +1754,22 @@ class _SendOpsMixin:
         if sent_at is None:
             return False
         trip_ms = max(0, int(round((time.monotonic() - sent_at) * 1000)))
-        await self._fire_callbacks("send_confirmed", crc, trip_ms)
+        # Queue the retry before the subscribers run: firmware schedules it as
+        # the ACK is matched, and a slow subscriber must not hold it back.
         if packet is not None and recipient_key is not None:
-            self._retry_return_path_after_flood_ack(packet, recipient_key)
+            await self._retry_return_path_after_flood_ack(packet, recipient_key)
+        await self._fire_callbacks("send_confirmed", crc, trip_ms)
         return True
 
-    def _retry_return_path_after_flood_ack(self, packet: Any, recipient_key: bytes) -> None:
+    async def _retry_return_path_after_flood_ack(self, packet: Any, recipient_key: bytes) -> None:
         """Re-teach our route when our ACK came back by flood (handleReturnPathRetry).
 
         Firmware BaseChatMesh::onAckRecv: an ACK for one of our messages that
         arrives flood-routed, from a contact we hold a direct path for, means the
         peer never got our reciprocal path. Re-send it directly. The teacher
-        applies the same "known out_path" test and its own settle delay.
+        applies the same "known out_path" test and its own settle delay, and
+        only queues the send here; its task is cancelled on stop(). Its
+        per-contact cooldown also spaces these retries, as for every teach.
         """
         try:
             if not packet.is_route_flood():
@@ -1781,12 +1780,12 @@ class _SendOpsMixin:
         teacher = getattr(handler, "return_path_teacher", None)
         if teacher is None:
             return
-        task = asyncio.ensure_future(
-            teacher.maybe_teach_from_flood_reply(
+        try:
+            await teacher.maybe_teach_from_flood_reply(
                 packet, recipient_key, recipient_key[0], reason="flood ACK"
             )
-        )
-        task.add_done_callback(_log_teach_failure)
+        except Exception as exc:
+            logger.warning("Return-path retry after a flood ACK failed: %s", exc)
 
     def sync_next_message(self) -> Optional[QueuedMessage]:
         """Pop and return the next queued message, or None."""
