@@ -139,3 +139,53 @@ class TestPlaintextVeto:
         assert (pk, txt_type) == (sender.get_public_key(), TXT_TYPE_PLAIN)
         assert plain[: len(plaintext)] == plaintext  # plus AES zero padding
         handler._build_ack_responses.assert_called_once()
+
+
+class TestPlaintextGate:
+    def _handler(self, gate, invalid, veto=None):
+        local, sender = LocalIdentity(), LocalIdentity()
+        contacts = MockContactBook()
+        contacts.contacts = [MockContact(public_key=sender.get_public_key().hex())]
+        handler = TextMessageHandler(
+            local,
+            contacts,
+            MagicMock(),
+            AsyncMock(),
+            MockEventService(),
+            plaintext_gate_fn=gate,
+            on_invalid_text_fn=invalid,
+            plaintext_veto_fn=veto,
+        )
+        handler._build_ack_responses = MagicMock(return_value=[])
+        return handler, local, sender
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("gate", [lambda *_: False, MagicMock(side_effect=RuntimeError)])
+    async def test_refused_sender_never_reaches_the_text_check(self, gate):
+        """Firmware applies the role/type gates before the UTF-8 check, so a
+        refused sender's malformed text must not raise DIAG1."""
+        invalid = MagicMock()
+        handler, local, sender = self._handler(gate, invalid)
+
+        pkt, _ = _dm(sender, local, b"bad\x07")
+        result = await handler(pkt)
+
+        assert result.authenticated is True
+        invalid.assert_not_called()
+        handler._build_ack_responses.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_admitted_text_is_checked_then_vetoed(self):
+        order = []
+        handler, local, sender = self._handler(
+            lambda *_: order.append("gate") or True,
+            lambda *_: order.append("invalid"),
+            lambda *_: order.append("veto") or False,
+        )
+
+        await handler(_dm(sender, local, b"bad\x07")[0])
+        assert order == ["gate", "invalid"]
+
+        order.clear()
+        await handler(_dm(sender, local, b"fine")[0])
+        assert order == ["gate", "veto"]

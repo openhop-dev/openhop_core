@@ -47,6 +47,7 @@ class TextMessageHandler(BaseHandler):
         should_ack_fn=None,
         plaintext_veto_fn=None,
         on_invalid_text_fn=None,
+        plaintext_gate_fn=None,
     ):
         self.local_identity = local_identity
         self.contacts = contacts
@@ -69,9 +70,14 @@ class TextMessageHandler(BaseHandler):
         # an ACK asserts acceptance, and asserting that on a broken hook is the
         # worse failure.
         self._should_ack = should_ack_fn
-        # MeshCore 1.19 hooks for a *server* owner, both run on an authenticated
-        # plaintext before anything is acknowledged, delivered or recorded:
+        # MeshCore 1.19 hooks for a *server* owner, run on an authenticated
+        # plaintext before anything is acknowledged, delivered or recorded, in
+        # firmware's order (simple_repeater / simple_room_server onPeerDataRecv):
         #
+        #     plaintext_gate_fn(sender_pubkey, txt_type, plaintext) -> bool
+        #         Runs first; False drops the message silently, before the text
+        #         check, so a sender or type the server refuses anyway never
+        #         raises DIAG1 (repeater: admin + supported type; room: type).
         #     plaintext_veto_fn(sender_pubkey, txt_type, plaintext) -> bool
         #         True drops the message silently (firmware's ReplyEchoGuard: a
         #         server refuses its own CLI reply sent back as a command).
@@ -80,8 +86,9 @@ class TextMessageHandler(BaseHandler):
         #         can raise ERR_EVENT_DIAG1 in its GET_STATUS err_events.
         #
         # ``plaintext`` is the whole decrypted body: timestamp, flags byte, text
-        # and padding. An exception in the veto drops the message, in the
-        # notifier is logged and ignored.
+        # and padding. An exception in the gate or veto drops the message, in
+        # the notifier is logged and ignored.
+        self._plaintext_gate = plaintext_gate_fn
         self._plaintext_veto = plaintext_veto_fn
         self._on_invalid_text = on_invalid_text_fn
         # Pending repeater-command responses keyed by the target contact's full
@@ -374,6 +381,16 @@ class TextMessageHandler(BaseHandler):
 
         sender_pubkey = self._contact_pubkey_bytes(matched_contact)
         timestamp_int = int.from_bytes(timestamp, "little")
+
+        if self._plaintext_gate is not None:
+            try:
+                admitted = bool(self._plaintext_gate(sender_pubkey, txt_type, bytes(decrypted)))
+            except Exception as hook_err:
+                self.log(f"Plaintext gate hook failed, dropping: {hook_err}")
+                admitted = False
+            if not admitted:
+                self.log(f"TXT_MSG txt_type={txt_type} refused by the owner; dropping")
+                return HandlerResult.consumed()
 
         # MeshCore 1.19 (BaseChatMesh::onPeerDataRecv): the text, from offset 5
         # or 9 for signed text, must be UTF-8 followed only by zero padding (and
