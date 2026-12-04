@@ -130,7 +130,9 @@ class RegionMap:
 
         code = packet.transport_codes[0]
         if not code:
-            return self.wildcard
+            # MeshCore 1.19: a zero code is the wildcard, subject to the same
+            # deny mask as any other region.
+            return None if self.wildcard.flags & mask else self.wildcard
 
         for region in self._regions:
             # Skip regions that explicitly deny this traffic type.
@@ -176,8 +178,9 @@ def capture_recv_region(region_map: Optional[RegionMap], pkt: Packet) -> None:
 
     - ``TRANSPORT_FLOOD``: match against ``REGION_DENY_FLOOD``-honouring regions
       and record that region's (single) key. A zero transport code resolves to
-      the wildcard, even when its deny flag is set, matching MeshCore 1.18's
-      ``findMatch`` early return. That request is mirrored as un-scoped.
+      the wildcard unless the wildcard denies flood (MeshCore 1.19
+      ``findMatch``). A wildcard match is mirrored as un-scoped; a denied one
+      leaves the scope unknowable, like an unresolved code.
     - ``FLOOD``: firmware sets ``recv_pkt_region = &getWildcard()`` unless the
       wildcard denies flood. Recorded as ``_recv_region_unscoped`` -- the
       requester chose un-scoped, and :func:`apply_reply_scope` mirrors it.
