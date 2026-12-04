@@ -215,9 +215,14 @@ def capture_recv_region(region_map: Optional[RegionMap], pkt: Packet) -> None:
         return
     pkt._recv_region_captured = True
     pkt._recv_region_unscoped = False
+    # Firmware ``recv_pkt_region`` itself: the matched RegionEntry, the
+    # wildcard, or None. A server answering SUBSCRIBE reads it to choose the
+    # push scope (the request's region unless that is the wildcard).
+    pkt._recv_region_entry = None
     route_type = pkt.get_route_type()
     if route_type == ROUTE_TYPE_TRANSPORT_FLOOD:
         entry = region_map.find_match(pkt, mask=REGION_DENY_FLOOD)
+        pkt._recv_region_entry = entry
         if entry is not None and entry.is_wildcard():
             pkt._recv_region_key = None
             pkt._recv_region_unscoped = True
@@ -226,6 +231,8 @@ def capture_recv_region(region_map: Optional[RegionMap], pkt: Packet) -> None:
     elif route_type == ROUTE_TYPE_FLOOD:
         pkt._recv_region_key = None
         pkt._recv_region_unscoped = not (region_map.wildcard.flags & REGION_DENY_FLOOD)
+        if pkt._recv_region_unscoped:
+            pkt._recv_region_entry = region_map.wildcard
     else:
         pkt._recv_region_key = None
 

@@ -388,3 +388,32 @@ class TestCaptureRecvRegion:
 
         _resolve_at_tx(reply, default_key=default_key)
         assert reply.get_route_type() == ROUTE_TYPE_FLOOD
+
+
+class TestRecvRegionEntry:
+    """capture_recv_region also keeps firmware's ``recv_pkt_region`` itself."""
+
+    def test_scoped_flood_records_the_matched_region(self):
+        region = RegionEntry(id=7, name="#nl-li")
+        pkt = _make_scoped_packet("#nl-li")
+        capture_recv_region(RegionMap([region]), pkt)
+        assert pkt._recv_region_entry is region
+
+    def test_plain_flood_records_the_wildcard_unless_denied(self):
+        rmap = RegionMap()
+        pkt = Packet()
+        pkt.header = ROUTE_TYPE_FLOOD
+        capture_recv_region(rmap, pkt)
+        assert pkt._recv_region_entry is rmap.wildcard
+
+        denying = RegionMap()
+        denying.wildcard.flags |= REGION_DENY_FLOOD
+        pkt = Packet()
+        pkt.header = ROUTE_TYPE_FLOOD
+        capture_recv_region(denying, pkt)
+        assert pkt._recv_region_entry is None
+
+    def test_unresolved_code_records_nothing(self):
+        pkt = _make_scoped_packet("#elsewhere")
+        capture_recv_region(RegionMap([RegionEntry(id=1, name="#here")]), pkt)
+        assert pkt._recv_region_entry is None
