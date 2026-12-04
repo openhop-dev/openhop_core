@@ -65,6 +65,11 @@ class _ContactCommandsMixin:
             self._write_err(ERR_CODE_ILLEGAL_ARG)
             return
         pubkey = data[0:PUB_KEY_SIZE]
+        if not any(pubkey):
+            # Firmware's empty-slot key (MeshCore 1.19 ContactInfo::isEmptySlot):
+            # never a usable contact, and the store refuses it.
+            self._write_err(ERR_CODE_ILLEGAL_ARG)
+            return
         adv_type = data[32]
         flags = data[33]
         # The wire byte is uint8_t (MeshCore CMD_ADD_UPDATE_CONTACT): its top two
@@ -89,6 +94,9 @@ class _ContactCommandsMixin:
             name_raw = data[name_start : len(data)].ljust(CONTACT_NAME_SIZE, b"\x00")
         else:
             name_raw = b"\x00" * CONTACT_NAME_SIZE
+        # MeshCore 1.19 forces the last byte to NUL: the app is not trusted to
+        # terminate the 32-byte field, so a name has at most 31 bytes.
+        name_raw = bytes(name_raw[: CONTACT_NAME_SIZE - 1])
         name = name_raw.split(b"\x00")[0].decode("utf-8", errors="replace")
         last_advert = 0
         if len(data) >= name_end + 4:
