@@ -279,8 +279,9 @@ async def test_self_advert_pushes_no_frame_to_client():
     assert bridge.contacts.get_count() == 0
 
 
-def test_build_advert_push_frames_name_truncated_to_32_bytes():
-    """Long name is truncated to 32 bytes in full frame."""
+def test_build_advert_push_frames_name_truncated_to_31_bytes_and_nul():
+    """A long name fills the 32-byte field as firmware's char name[32] does:
+    31 bytes and a terminating NUL."""
     pubkey = bytes(range(32))
     long_name = "A" * 64
     contact = Contact(public_key=pubkey, name=long_name)
@@ -288,7 +289,7 @@ def test_build_advert_push_frames_name_truncated_to_32_bytes():
     assert full is not None
     name_slice = full[36 + MAX_PATH_SIZE : 36 + MAX_PATH_SIZE + 32]
     assert len(name_slice) == 32
-    assert name_slice == b"A" * 32
+    assert name_slice == b"A" * 31 + b"\x00"
 
 
 class _MockBridgeSendRawDirect:

@@ -102,12 +102,16 @@ async def test_flood_ack_for_our_message_retries_the_return_path():
     bridge._track_pending_ack(0xA1B2C3D4, recipient_key=recipient)
     pkt = _ack_packet(ROUTE_TYPE_FLOOD, 0xA1B2C3D4)
 
+    order = []
+    teacher.maybe_teach_from_flood_reply.side_effect = lambda *a, **k: order.append("teach")
+    bridge.on_send_confirmed(lambda *a: order.append("confirmed"))
+
     assert await bridge._try_confirm_send(0xA1B2C3D4, packet=pkt) is True
-    await asyncio.sleep(0)
 
     teacher.maybe_teach_from_flood_reply.assert_awaited_once_with(
         pkt, recipient, 0x42, reason="flood ACK"
     )
+    assert order == ["teach", "confirmed"]  # queued before subscribers run
 
 
 @pytest.mark.asyncio
@@ -150,3 +154,97 @@ async def test_ack_handler_passes_the_packet_to_a_listener_that_asks():
 
     assert seen == [(0x01020304, pkt)]
     assert pkt.is_marked_do_not_retransmit()
+
+
+def test_packet_opt_in_needs_an_extra_keyword():
+    from openhop_core.util.callbacks import accepts_keyword
+
+    def legacy_ack(packet):  # the CRC argument happens to be named packet
+        return packet
+
+    def opted_ack(crc, packet=None):
+        return crc
+
+    def legacy_req(client, ts, packet):
+        return packet
+
+    def opted_req(client, ts, data, *, packet=None):
+        return data
+
+    def wrapper(*args, **kwargs):
+        return args
+
+    assert not accepts_keyword(legacy_ack, "packet")
+    assert accepts_keyword(opted_ack, "packet")
+    assert not accepts_keyword(legacy_req, "packet", positional=3)
+    assert accepts_keyword(opted_req, "packet", positional=3)
+    assert not accepts_keyword(wrapper, "packet")
+
+
+@pytest.mark.asyncio
+async def test_legacy_ack_listener_named_packet_gets_the_crc_once():
+    from openhop_core.node.handlers.ack import AckHandler
+
+    handler = AckHandler(MagicMock(), None)
+    seen = []
+    handler.set_ack_received_callback(lambda packet: seen.append(packet))
+    await handler(_ack_packet(ROUTE_TYPE_FLOOD, 0x0A0B0C0D))
+    assert seen == [0x0A0B0C0D]
+
+
+@pytest.mark.asyncio
+async def test_stop_cancels_a_queued_flood_ack_teach():
+    from openhop_core.node.handlers.return_path import ReturnPathTeacher
+
+    teacher = ReturnPathTeacher.__new__(ReturnPathTeacher)
+    teacher._pending_teaches = set()
+    task = asyncio.ensure_future(asyncio.sleep(10))
+    teacher._pending_teaches.add(task)
+
+    from openhop_core.node.handlers.protocol_response import ProtocolResponseHandler
+
+    handler = ProtocolResponseHandler.__new__(ProtocolResponseHandler)
+    handler._pending_reciprocals = set()
+    handler.return_path_teacher = teacher
+    handler.cancel_pending_reciprocals()
+    await asyncio.sleep(0)
+    assert task.cancelled()
+
+
+@pytest.mark.parametrize(
+    "name, field_start",
+    [
+        ("A" * 30 + "é", b"A" * 30 + b"\x00"),  # é would need bytes 31-32
+        ("A" * 29 + "é", b"A" * 29 + "é".encode()),  # fits in 31
+        ("A" * 40, b"A" * 31),
+    ],
+)
+def test_contact_name_field_always_ends_in_nul(name, field_start):
+    from openhop_core.companion.frame_server.frames import _encode_contact_fields
+
+    contact = Contact(public_key=bytes([5] * 32), name=name)
+    field = _encode_contact_fields(contact)[32 + 3 + MAX_PATH_SIZE :][:32]
+    assert field[31] == 0
+    assert field.startswith(field_start)
+    field.split(b"\x00")[0].decode("utf-8")  # whole characters only
+
+
+@pytest.mark.asyncio
+async def test_app_name_with_a_split_character_round_trips_with_a_nul():
+    server, bridge, _ = _server()
+    raw = b"A" * 30 + "é".encode()  # é straddles byte 31
+    await server._cmd_add_update_contact(_contact_frame(bytes(range(1, 33)), raw))
+
+    from openhop_core.companion.frame_server.frames import _encode_contact_fields
+
+    contact = bridge.add_update_contact.call_args.args[0]
+    field = _encode_contact_fields(contact)[32 + 3 + MAX_PATH_SIZE :][:32]
+    assert field[31] == 0
+
+
+def test_transient_store_refuses_an_all_zero_key():
+    from openhop_core.companion.constants import ADV_TYPE_NONE
+
+    store = ContactStore(max_contacts=5)
+    assert store.add_transient(Contact(public_key=bytes(32), adv_type=ADV_TYPE_NONE)) is False
+    assert store.get_count() == 0

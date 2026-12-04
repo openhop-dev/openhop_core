@@ -163,8 +163,11 @@ class ContactStore:
         is capped at MAX_ANON_CONTACTS, reusing the oldest transient slot (by
         lastmod) when full. Real contacts are never evicted.
 
-        Returns True on success, False only if the call is somehow misused.
+        Returns True on success, False for an all-zero key (an empty slot) or
+        if the call is somehow misused.
         """
+        if self.is_empty_key(contact.public_key):
+            return False
         if contact.public_key in self._contacts:
             return self.update(contact)
         anon_keys = [k for k, c in self._contacts.items() if c.adv_type == ADV_TYPE_NONE]
