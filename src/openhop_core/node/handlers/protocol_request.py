@@ -23,6 +23,8 @@ REQ_TYPE_GET_TELEMETRY_DATA = 0x03
 REQ_TYPE_GET_ACCESS_LIST = 0x05
 REQ_TYPE_GET_NEIGHBOURS = 0x06
 REQ_TYPE_GET_OWNER_INFO = 0x07  # Variable-length: tag(4) + "version\nname\nowner"
+REQ_TYPE_SUBSCRIBE = 0x08  # Telemetry delta push subscription (sensor; repeater since 1.19)
+REQ_TYPE_UNSUBSCRIBE = 0x09
 
 # Response delay (matching C++ SERVER_RESPONSE_DELAY)
 SERVER_RESPONSE_DELAY_MS = 500

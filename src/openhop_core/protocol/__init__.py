@@ -18,6 +18,10 @@ from .constants import (
     CONTACT_TYPE_REPEATER,
     CONTACT_TYPE_ROOM_SERVER,
     CONTACT_TYPE_UNKNOWN,
+    ERR_EVENT_CAD_TIMEOUT,
+    ERR_EVENT_DIAG1,
+    ERR_EVENT_FULL,
+    ERR_EVENT_STARTRX_TIMEOUT,
     MAX_ADVERT_DATA_SIZE,
     MAX_HASH_SIZE,
     MAX_PACKET_PAYLOAD,
@@ -50,6 +54,8 @@ from .constants import (
     REQ_TYPE_GET_OWNER_INFO,
     REQ_TYPE_GET_STATUS,
     REQ_TYPE_GET_TELEMETRY_DATA,
+    REQ_TYPE_SUBSCRIBE,
+    REQ_TYPE_UNSUBSCRIBE,
     ROUTE_TYPE_DIRECT,
     ROUTE_TYPE_FLOOD,
     ROUTE_TYPE_TRANSPORT_DIRECT,
@@ -91,6 +97,7 @@ from .region_map import (
     capture_recv_region,
     choose_reply_scope,
 )
+from .text_guard import ReplyEchoGuard, is_valid_utf8_text_and_padding
 from .transport_keys import calc_transport_code, get_auto_key_for, scope_packet
 from .utils import decode_appdata, is_self_advert, parse_advert_payload
 
@@ -182,6 +189,8 @@ __all__ = [
     "REQ_TYPE_GET_STATUS",
     "REQ_TYPE_GET_TELEMETRY_DATA",
     "REQ_TYPE_GET_OWNER_INFO",
+    "REQ_TYPE_SUBSCRIBE",
+    "REQ_TYPE_UNSUBSCRIBE",
     "TELEM_PERM_BASE",
     "TELEM_PERM_LOCATION",
     "TELEM_PERM_ENVIRONMENT",
@@ -193,4 +202,12 @@ __all__ = [
     "PERM_ACL_ADMIN",
     "acl_role",
     "acl_is_admin",
+    # Dispatcher error-event flags (GET_STATUS err_events)
+    "ERR_EVENT_FULL",
+    "ERR_EVENT_CAD_TIMEOUT",
+    "ERR_EVENT_STARTRX_TIMEOUT",
+    "ERR_EVENT_DIAG1",
+    # MeshCore 1.19 text checks
+    "is_valid_utf8_text_and_padding",
+    "ReplyEchoGuard",
 ]
