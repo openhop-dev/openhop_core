@@ -182,12 +182,13 @@ class ProtocolRequestHandler:
             # Replay protection (onPeerDataRecv PAYLOAD_TYPE_REQ), on the REQ-only
             # watermark, so a captured REQ cannot be replayed. Enforced here in
             # the core handler, not left to app code.
-            if not self._prepare_watermark(client):
+            field = self._watermark_field(client)
+            if field is None:
                 # Nowhere to keep a replay watermark: refuse rather than answer
                 # without replay protection.
                 self.log(f"REQ from 0x{src_hash:02X} refused: client cannot hold a watermark")
                 return HandlerResult.consumed()
-            last_ts = self._get_last_req_ts(client)
+            last_ts = self._get_last_req_ts(client, field)
             is_room = self.replay_mode == "room"
             if timestamp < last_ts or (not is_room and timestamp == last_ts):
                 self.log(
@@ -199,7 +200,7 @@ class ProtocolRequestHandler:
             if is_room:
                 # simple_room_server: the watermark and activity move before the
                 # request is handled, and stay moved if it yields no reply.
-                self._advance_client_watermark(client, timestamp)
+                self._advance_client_watermark(client, timestamp, field)
                 if self.on_request_accepted is not None:
                     try:
                         self.on_request_accepted(client, timestamp)
@@ -217,7 +218,7 @@ class ProtocolRequestHandler:
                 return HandlerResult.consumed()
 
             if not is_room:
-                self._advance_client_watermark(client, timestamp)
+                self._advance_client_watermark(client, timestamp, field)
             return HandlerResult.consumed(
                 self._build_response(packet, client, response_data, shared_secret)
             )
@@ -274,53 +275,47 @@ class ProtocolRequestHandler:
         return None
 
     @staticmethod
-    def _prepare_watermark(client) -> bool:
-        """Make sure ``client`` can hold a REQ watermark; False if it cannot.
-
-        A client without the 1.19 field gets it, starting at zero as a new
-        firmware slot does. One that cannot take it (a ``__slots__`` class)
-        keeps the shared pre-1.19 ``last_timestamp`` if that is writable.
-        """
-        if getattr(client, "last_req_timestamp", None) is not None:
-            return True
-        try:
-            client.last_req_timestamp = 0
-            return True
-        except (AttributeError, TypeError):
-            pass
-        try:
-            client.last_timestamp = getattr(client, "last_timestamp", 0) or 0
-            return True
-        except (AttributeError, TypeError):
-            return False
-
-    def _get_last_req_ts(self, client) -> int:
-        """Last accepted REQ timestamp for this client (0 if none).
+    def _watermark_field(client) -> Optional[str]:
+        """The writable attribute that holds ``client``'s REQ watermark, or None.
 
         MeshCore 1.19 keeps it apart from the login/text watermark
         (``ClientInfo::last_req_timestamp``): zero for a new or reloaded entry,
-        and untouched by a later login.
+        and untouched by a later login. A client without that field gets it at
+        zero, as a new firmware slot does. One that cannot take it (a
+        ``__slots__`` class, a read-only property) keeps the shared pre-1.19
+        ``last_timestamp``. The same field is read and advanced, so a
+        watermark is never checked in one place and kept in another.
         """
-        ts = getattr(client, "last_req_timestamp", None)
-        if ts is None:
-            # A client object that cannot hold the 1.19 watermark keeps the
-            # shared pre-1.19 one, so it never loses replay protection.
-            ts = getattr(client, "last_timestamp", 0)
+        for name in ("last_req_timestamp", "last_timestamp"):
+            current = getattr(client, name, None)
+            try:
+                setattr(client, name, current if current is not None else 0)
+            except (AttributeError, TypeError):
+                continue
+            return name
+        return None
+
+    def _get_last_req_ts(self, client, field: Optional[str] = None) -> int:
+        """Last accepted REQ timestamp for this client (0 if none)."""
+        field = field or self._watermark_field(client)
+        ts = getattr(client, field, 0) if field else 0
         try:
             return int(ts) if ts is not None else 0
         except (TypeError, ValueError):
             return 0
 
-    def _advance_client_watermark(self, client, timestamp: int) -> None:
+    def _advance_client_watermark(
+        self, client, timestamp: int, field: Optional[str] = None
+    ) -> None:
         """Advance the replay watermark (and last_activity) after a valid REQ."""
-        # Monotonic: the watermark must never move backwards, even if another
-        # accepted request advanced it between our replay check and this write.
-        watermark = max(self._get_last_req_ts(client), timestamp)
-        try:
-            client.last_req_timestamp = watermark
-        except (AttributeError, TypeError):
+        field = field or self._watermark_field(client)
+        if field is not None:
+            # Monotonic: the watermark must never move backwards, even if
+            # another accepted request advanced it between our replay check
+            # and this write.
+            watermark = max(self._get_last_req_ts(client, field), timestamp)
             try:
-                client.last_timestamp = watermark  # see _get_last_req_ts
+                setattr(client, field, watermark)
             except (AttributeError, TypeError):
                 pass
         try:

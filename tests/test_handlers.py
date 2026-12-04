@@ -2214,6 +2214,24 @@ class TestProtocolRequestHandler:
         handler.get_clients_fn = lambda _h: [frozen]
         assert (await handler(build_req(1000))).response is None
 
+    @pytest.mark.asyncio
+    async def test_read_only_req_field_falls_back_to_the_shared_watermark(self):
+        handler, client, build_req = self._req_handler_with_client()
+
+        class Legacy:
+            last_req_timestamp = property(lambda self: 0)
+
+        legacy = Legacy()
+        for name in ("id", "public_key", "shared_secret", "out_path", "out_path_len"):
+            setattr(legacy, name, getattr(client, name))
+        legacy.last_timestamp = 0
+        legacy.last_activity = 0
+        handler.get_clients_fn = lambda _h: [legacy]
+
+        assert (await handler(build_req(1000))).response is not None
+        assert legacy.last_timestamp == 1000
+        assert (await handler(build_req(1000))).response is None  # replay
+
     def test_unknown_replay_mode_is_refused(self):
         with pytest.raises(ValueError):
             ProtocolRequestHandler(self.local_identity, self.contacts, replay_mode="sensor")

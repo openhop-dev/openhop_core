@@ -374,3 +374,17 @@ async def test_cancelled_teach_does_not_erase_a_newer_claim():
     teacher.cancel_pending()
     await teacher.wait_for_pending()
     assert teacher._last_taught[key] == 999.0
+
+
+@pytest.mark.asyncio
+async def test_cancelled_teach_spares_a_newer_claim_from_the_same_tick():
+    teacher = _teacher()
+    teacher._time = lambda: 100.0  # every claim has the same value
+    key = bytes([7] * 32)
+    assert await _start_teach(teacher, key)
+    await asyncio.sleep(0)
+    teacher.note_evidence_teach(key)  # a newer claim, equal in value
+    newer = teacher._last_taught[key]
+    teacher.cancel_pending()
+    await teacher.wait_for_pending()
+    assert teacher._last_taught[key] is newer

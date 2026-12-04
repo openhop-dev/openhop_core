@@ -239,6 +239,12 @@ def _hop_count(len_byte: int) -> int:
         return 0
 
 
+class _Claim(float):
+    """A teach's cooldown time, told apart from an equal time by identity."""
+
+    __slots__ = ()
+
+
 class _FloodCopy:
     """The best-received copy of one flood reply, keyed by its packet hash.
 
@@ -380,8 +386,12 @@ class ReturnPathTeacher:
             await asyncio.gather(*tuple(self._pending_teaches), return_exceptions=True)
 
     def _restore_cooldown(self, key: bytes, previous: Optional[float], claim: float) -> None:
-        """Give back a teach's cooldown claim, unless a newer teach replaced it."""
-        if self._last_taught.get(key) != claim:
+        """Give back a teach's cooldown claim, unless a newer teach replaced it.
+
+        Compared by identity: a newer claim made in the same clock tick has the
+        same value but is another object.
+        """
+        if self._last_taught.get(key) is not claim:
             return
         if previous is None:
             self._last_taught.pop(key, None)
@@ -853,7 +863,7 @@ class ReturnPathTeacher:
 
         # Claim the cooldown now: everything past this point is asynchronous.
         previous = self._last_taught.get(key)
-        claim = self._time()
+        claim = _Claim(self._time())
         self._last_taught[key] = claim
         state = {"injecting": False}
 
