@@ -235,6 +235,20 @@ class TestCompanionCLITimezone:
         assert bridge.prefs.tz_offset == pytest.approx(stored)
         assert bridge.cli.handle("get tz.offset") == shown
 
+    @pytest.mark.parametrize(
+        "command, reply",
+        [
+            ("get adc.multiplier", "Error: unsupported"),
+            ("set adc.multiplier 1.5", "Error: unsupported"),
+            ("set adc.multiplier 0", "Error: unsupported"),
+            ("set adc.multiplier nan", "Error: unsupported"),
+            ("set adc.multiplier 10.5", "Error, must be from 0 to 10"),
+            ("set adc.multiplier -1", "Error, must be from 0 to 10"),
+        ],
+    )
+    def test_adc_multiplier_answers_like_a_board_without_one(self, command, reply):
+        assert _make_bridge().cli.handle(command) == reply
+
     @pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
     def test_tz_offset_refuses_non_finite(self, value):
         bridge = _make_bridge()

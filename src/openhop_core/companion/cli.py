@@ -401,4 +401,15 @@ class CompanionCLI:
             c.set_tz_offset(tz)
             return "OK"
 
+        # MeshCore 1.19 companion adc.multiplier: a host has no battery ADC, so
+        # firmware's board.setAdcMultiplier()/getAdcMultiplier() answer as on a
+        # board without one. NaN passes the range test there too.
+        if command == "get adc.multiplier":
+            return "Error: unsupported"
+        if command.startswith("set adc.multiplier "):
+            mult = _atof(command[19:]) or 0.0
+            if mult < 0.0 or mult > 10.0:
+                return "Error, must be from 0 to 10"
+            return "Error: unsupported"
+
         return None
