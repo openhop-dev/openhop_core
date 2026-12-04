@@ -1151,11 +1151,13 @@ async def test_cmd_send_status_req_empty_raw_bytes_no_push():
 
 
 @pytest.mark.asyncio
-async def test_cmd_send_status_req_success_sends_push_with_data():
-    """Successful status request with data sends PUSH_CODE_STATUS_RESPONSE with raw_bytes."""
+@pytest.mark.parametrize("struct_len", [56, 52], ids=["repeater", "room"])
+async def test_cmd_send_status_req_success_sends_push_with_data(struct_len):
+    """Successful status request with data sends PUSH_CODE_STATUS_RESPONSE with raw_bytes:
+    a repeater's 56-byte RepeaterStats or a room's 52-byte ServerStats."""
     from openhop_core.companion.constants import PUSH_CODE_STATUS_RESPONSE
 
-    raw = b"\x01" * 56
+    raw = b"\x01" * struct_len
     bridge = Mock()
     bridge._start_status_request = AsyncMock(
         return_value={
@@ -1177,8 +1179,8 @@ async def test_cmd_send_status_req_success_sends_push_with_data():
     status_frames = [f for f in frames if f[0] == PUSH_CODE_STATUS_RESPONSE]
     assert frames[0] == bytes([RESP_CODE_SENT, 1]) + struct.pack("<II", 0x3344, 7000)
     assert len(status_frames) == 1
-    # Frame: cmd(1) + reserved(1) + pubkey_prefix(6) + raw_bytes(56) = 64
-    assert len(status_frames[0]) == 64
+    # Frame: cmd(1) + reserved(1) + pubkey_prefix(6) + the struct: 64 or 60
+    assert len(status_frames[0]) == 8 + struct_len
     assert status_frames[0][8:] == raw
 
 

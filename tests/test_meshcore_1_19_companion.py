@@ -244,6 +244,15 @@ async def test_app_name_with_a_split_character_round_trips_with_a_nul():
 
 
 @pytest.mark.asyncio
+async def test_short_malformed_name_keeps_replacement_decoding():
+    server, bridge, _ = _server()
+    await server._cmd_add_update_contact(
+        _contact_frame(bytes(range(1, 33)), b"Name\xc3".ljust(32, b"\x00"))
+    )
+    assert bridge.add_update_contact.call_args.args[0].name == "Name\ufffd"
+
+
+@pytest.mark.asyncio
 async def test_app_name_split_emoji_keeps_the_preceding_bytes():
     server, bridge, _ = _server()
     raw = b"B" * 28 + "\U0001F600".encode()  # 4-byte emoji, cut after 3
@@ -267,6 +276,31 @@ async def test_no_flood_ack_retry_after_stop():
 
     assert await bridge._try_confirm_send(9, packet=_ack_packet(ROUTE_TYPE_FLOOD, 9)) is True
     teacher.maybe_teach_from_flood_reply.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_teach_cancelled_before_it_runs_releases_its_cooldown():
+    from openhop_core.node.handlers.return_path import ReturnPathTeacher
+
+    teacher = ReturnPathTeacher(MagicMock(), LocalIdentity(), None)
+    teacher._injector = AsyncMock()
+    teacher._shared_secret_for = lambda _k: b"s" * 32
+    key = bytes([3] * 32)
+    assert await teacher._teach(
+        contact_pubkey=key,
+        dest_hash=3,
+        embedded_path=b"",
+        embedded_len_byte=0,
+        out_path=b"",
+        out_path_len=0,
+        shared_secret=None,
+        reason="t",
+        settle_s=3.0,
+    )
+    assert key in teacher._last_taught
+    teacher.cancel_pending()  # before the task ever runs
+    await teacher.wait_for_pending()
+    assert key not in teacher._last_taught
 
 
 @pytest.mark.asyncio

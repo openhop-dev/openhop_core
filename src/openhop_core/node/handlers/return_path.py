@@ -850,7 +850,8 @@ class ReturnPathTeacher:
 
         # Claim the cooldown now: everything past this point is asynchronous.
         previous = self._last_taught.get(key)
-        self._last_taught[key] = self._time()
+        claim = self._time()
+        self._last_taught[key] = claim
 
         # Firmware queues this send (sendDirect with a 3s delay) rather than
         # blocking. Awaiting it here would stall the RX path — the injector can
@@ -873,6 +874,14 @@ class ReturnPathTeacher:
         )
         self._pending_teaches.add(task)
         task.add_done_callback(self._pending_teaches.discard)
+
+        def _release_if_cancelled(t: "asyncio.Future") -> None:
+            # A task cancelled before it ever ran never reaches its own handler;
+            # release the claim here, unless a newer teach has replaced it.
+            if t.cancelled() and self._last_taught.get(key) == claim:
+                self._restore_cooldown(key, previous)
+
+        task.add_done_callback(_release_if_cancelled)
         return True
 
     async def _dispatch_teach(

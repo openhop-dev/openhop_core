@@ -97,11 +97,12 @@ class _ContactCommandsMixin:
         # MeshCore 1.19 forces the last byte to NUL: the app is not trusted to
         # terminate the 32-byte field, so a name has at most 31 bytes.
         name_raw = bytes(name_raw[: CONTACT_NAME_SIZE - 1])
-        # A character split by that cut is dropped whole. Firmware keeps its
-        # leading bytes, which no app can display; decoding them would turn
-        # them into U+FFFD and change the bytes before the NUL instead.
-        name_raw = name_raw.split(b"\x00")[0]
-        name = _cut_utf8(name_raw, len(name_raw)).decode("utf-8", errors="replace")
+        if b"\x00" not in name_raw:
+            # A character split by that cut is dropped whole. Firmware keeps its
+            # leading bytes, which no app can display; decoding them would turn
+            # them into U+FFFD and change the bytes before the NUL instead.
+            name_raw = _cut_utf8(name_raw, len(name_raw))
+        name = name_raw.split(b"\x00")[0].decode("utf-8", errors="replace")
         last_advert = 0
         if len(data) >= name_end + 4:
             last_advert = struct.unpack_from("<I", data, name_end)[0]

@@ -2172,10 +2172,13 @@ class TestProtocolRequestHandler:
         assert slotted.last_activity > 0
         assert (await handler(build_req(1000))).response is None  # same timestamp: replay
 
-        # A new entry for the same peer starts at zero, like a new firmware slot.
+        # The watermark lives on the client object (the shared pre-1.19 one):
+        # a new entry for the same peer starts from its own value.
+        assert slotted.last_timestamp == 1000
         fresh = Slotted()
         for name in Slotted.__slots__:
             setattr(fresh, name, getattr(slotted, name))
+        fresh.last_timestamp = 0
         handler.get_clients_fn = lambda _h: [fresh]
         assert (await handler(build_req(5))).response is not None
 
