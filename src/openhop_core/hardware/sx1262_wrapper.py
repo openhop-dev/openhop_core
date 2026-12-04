@@ -60,6 +60,10 @@ class SX1262Radio(LoRaRadio):
     # SX1262 receiver-sensitivity workaround used by other SX126x implementations:
     # set bit 0 at register 0x08B5 while preserving all other bits.
     REG_RX_SENSITIVITY = 0x08B5
+    # Received LoRa header info; bit 4 is set when the explicit header said the
+    # payload carries a CRC (RadioLib RADIOLIB_SX126X_REG_FREQ_ERROR_RX_CRC).
+    REG_RX_HEADER_CRC = 0x076B
+    RX_HEADER_CRC_ON = 0x10
     REG_RX_SENSITIVITY_BIT0 = 0x01
 
     def __init__(
@@ -514,6 +518,23 @@ class SX1262Radio(LoRaRadio):
             if not self._tx_buffer_busy:
                 self._rx_done_event.set()
 
+    def _last_rx_had_crc(self) -> bool:
+        """Whether the last received explicit header declared a payload CRC.
+
+        MeshCore 1.19 drops a packet whose header says "no CRC": its payload
+        was never checked, so RX_DONE without CRC_ERR proves nothing. Firmware
+        assumes a CRC when the header cannot be inspected; a failed register
+        read is treated the same way, so a bus hiccup never drops a packet.
+        Called under ``_rx_lock`` while the completed RX is being claimed,
+        before the radio can start another reception.
+        """
+        try:
+            value = self.lora.readRegister(self.REG_RX_HEADER_CRC, 1)
+            return bool(value[0] & self.RX_HEADER_CRC_ON)
+        except Exception as exc:
+            logger.debug(f"[RX] Could not read the header CRC flag: {exc}")
+            return True
+
     async def _drain_pending_rx_irq_before_buffer_reuse(self) -> None:
         """Drain latched packet-bearing RX IRQ state before CAD/TX buffer reuse."""
         if not self._pending_rx_irq_status:
@@ -528,6 +549,9 @@ class SX1262Radio(LoRaRadio):
             try:
                 if pending_irq & self.lora.IRQ_CRC_ERR:
                     self.crc_error_count += 1
+                elif pending_irq & self.lora.IRQ_RX_DONE and not self._last_rx_had_crc():
+                    self.crc_error_count += 1
+                    logger.debug("[RX] Drained a packet whose header says no CRC; dropped")
                 elif pending_irq & self.lora.IRQ_RX_DONE:
                     payloadLengthRx, rxStartBufferPointer = self.lora.getRxBufferStatus()
                     if payloadLengthRx > 0:
@@ -668,6 +692,15 @@ class SX1262Radio(LoRaRadio):
                                             self.crc_error_count,
                                             diag_err,
                                         )
+                                elif (
+                                    irqStat & self.lora.IRQ_RX_DONE and not self._last_rx_had_crc()
+                                ):
+                                    # MeshCore 1.19: counted as a receive error.
+                                    self.crc_error_count += 1
+                                    logger.debug(
+                                        "[RX] Packet header says no CRC; dropped (#%d)",
+                                        self.crc_error_count,
+                                    )
                                 elif irqStat & self.lora.IRQ_RX_DONE:
                                     (
                                         payloadLengthRx,
