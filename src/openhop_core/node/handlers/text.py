@@ -10,6 +10,7 @@ from ...protocol.constants import (
     TXT_TYPE_SIGNED_PLAIN,
 )
 from ...protocol.region_map import apply_reply_scope
+from ...protocol.text_guard import is_valid_utf8_text_and_padding
 from .base import BaseHandler
 from .result import HandlerResult
 
@@ -44,6 +45,8 @@ class TextMessageHandler(BaseHandler):
         event_service=None,
         radio_config=None,
         should_ack_fn=None,
+        plaintext_veto_fn=None,
+        on_invalid_text_fn=None,
     ):
         self.local_identity = local_identity
         self.contacts = contacts
@@ -66,6 +69,21 @@ class TextMessageHandler(BaseHandler):
         # an ACK asserts acceptance, and asserting that on a broken hook is the
         # worse failure.
         self._should_ack = should_ack_fn
+        # MeshCore 1.19 hooks for a *server* owner, both run on an authenticated
+        # plaintext before anything is acknowledged, delivered or recorded:
+        #
+        #     plaintext_veto_fn(sender_pubkey, txt_type, plaintext) -> bool
+        #         True drops the message silently (firmware's ReplyEchoGuard: a
+        #         server refuses its own CLI reply sent back as a command).
+        #     on_invalid_text_fn(sender_pubkey, txt_type) -> None
+        #         Told when the text fails the UTF-8/padding check, so a server
+        #         can raise ERR_EVENT_DIAG1 in its GET_STATUS err_events.
+        #
+        # ``plaintext`` is the whole decrypted body: timestamp, flags byte, text
+        # and padding. An exception in the veto drops the message, in the
+        # notifier is logged and ignored.
+        self._plaintext_veto = plaintext_veto_fn
+        self._on_invalid_text = on_invalid_text_fn
         # Pending repeater-command responses keyed by the target contact's full
         # public key (32 bytes). A CLI_DATA reply is delivered to the waiter for
         # its authenticated sender only; every other message flows to normal
@@ -356,6 +374,29 @@ class TextMessageHandler(BaseHandler):
 
         sender_pubkey = self._contact_pubkey_bytes(matched_contact)
         timestamp_int = int.from_bytes(timestamp, "little")
+
+        # MeshCore 1.19 (BaseChatMesh::onPeerDataRecv): the text, from offset 5
+        # or 9 for signed text, must be UTF-8 followed only by zero padding (and
+        # the extended-attempt byte). Anything else is dropped before the ACK,
+        # the sync_since update and delivery, so nothing refused is acknowledged.
+        if not is_valid_utf8_text_and_padding(bytes(message_body)):
+            self.log(f"Invalid text payload from {sender_pubkey[:2].hex()}; dropping")
+            if self._on_invalid_text is not None:
+                try:
+                    self._on_invalid_text(sender_pubkey, txt_type)
+                except Exception as hook_err:
+                    self.log(f"Invalid-text hook failed: {hook_err}")
+            return HandlerResult.consumed()
+
+        if self._plaintext_veto is not None:
+            try:
+                vetoed = bool(self._plaintext_veto(sender_pubkey, txt_type, bytes(decrypted)))
+            except Exception as hook_err:
+                self.log(f"Plaintext veto hook failed, dropping: {hook_err}")
+                vetoed = True
+            if vetoed:
+                self.log(f"TXT_MSG txt_type={txt_type} vetoed by the owner; dropping")
+                return HandlerResult.consumed()
 
         # Determine message routing type from packet header. Both plain flood
         # (ROUTE_TYPE_FLOOD) and transport-scoped flood (ROUTE_TYPE_TRANSPORT_FLOOD)
