@@ -379,6 +379,12 @@ class ReturnPathTeacher:
         if self._pending_teaches:
             await asyncio.gather(*tuple(self._pending_teaches), return_exceptions=True)
 
+    def _restore_cooldown(self, key: bytes, previous: Optional[float]) -> None:
+        if previous is None:
+            self._last_taught.pop(key, None)
+        else:
+            self._last_taught[key] = previous
+
     def cancel_pending(self) -> None:
         """Cancel teaches still waiting out their settle delay (shutdown)."""
         for task in tuple(self._pending_teaches):
@@ -886,10 +892,15 @@ class ReturnPathTeacher:
     ) -> None:
         """Wait out the settle window, then build and transmit the best teach.
 
-        Rolls the cooldown back on any failure so the next trigger can retry.
+        Rolls the cooldown back on any failure, or on cancellation before the
+        send, so the next trigger can retry.
         """
         if settle_s > 0.0:
-            await self._settle(settle_s)
+            try:
+                await self._settle(settle_s)
+            except asyncio.CancelledError:
+                self._restore_cooldown(key, previous_cooldown)
+                raise
 
         # Pick the best-received copy collected during the window. Falls back to
         # the seed passed in (the first-arrived copy) when nothing better was
@@ -919,10 +930,7 @@ class ReturnPathTeacher:
             teach.set_path(out_path, out_path_len)
             await self._injector(teach)
         except Exception as e:
-            if previous_cooldown is None:
-                self._last_taught.pop(key, None)
-            else:
-                self._last_taught[key] = previous_cooldown
+            self._restore_cooldown(key, previous_cooldown)
             self._log(f"[ReturnPath] Failed to send teach to 0x{dest_hash:02X}: {e}")
             return
 

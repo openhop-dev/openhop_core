@@ -6,6 +6,7 @@ Handles REQ packets and sends RESPONSE packets with requested data.
 
 import struct
 import time
+from collections import OrderedDict
 from typing import Callable, Optional
 
 from openhop_core.protocol import PacketBuilder
@@ -29,6 +30,10 @@ REQ_TYPE_UNSUBSCRIBE = 0x09
 
 # Response delay (matching C++ SERVER_RESPONSE_DELAY)
 SERVER_RESPONSE_DELAY_MS = 500
+
+
+# Clients kept by the fallback watermark table (see ProtocolRequestHandler).
+_MAX_FALLBACK_WATERMARKS = 1024
 
 
 class ProtocolRequestHandler:
@@ -92,8 +97,10 @@ class ProtocolRequestHandler:
         self.replay_mode = replay_mode
         self.on_request_accepted = on_request_accepted
         # Watermarks for client objects that cannot take a last_req_timestamp
-        # attribute (e.g. a __slots__ class), keyed by public key.
-        self._req_watermarks: dict = {}
+        # attribute (e.g. a __slots__ class). Keyed by the object as well as
+        # its key, so a new entry for the same peer starts at zero as a new
+        # firmware slot does; bounded, oldest dropped first.
+        self._req_watermarks: "OrderedDict[tuple, int]" = OrderedDict()
 
     async def __call__(self, packet) -> HandlerResult:
         """
@@ -280,7 +287,7 @@ class ProtocolRequestHandler:
         """
         ts = getattr(client, "last_req_timestamp", None)
         if ts is None:
-            ts = self._req_watermarks.get(self._client_key(client), 0)
+            ts = self._req_watermarks.get(self._fallback_key(client), 0)
         try:
             return int(ts) if ts is not None else 0
         except (TypeError, ValueError):
@@ -294,14 +301,20 @@ class ProtocolRequestHandler:
         try:
             client.last_req_timestamp = watermark
         except (AttributeError, TypeError):
-            key = self._client_key(client)
-            if key is not None:
-                self._req_watermarks[key] = watermark
+            key = self._fallback_key(client)
+            self._req_watermarks.pop(key, None)
+            self._req_watermarks[key] = watermark
+            while len(self._req_watermarks) > _MAX_FALLBACK_WATERMARKS:
+                self._req_watermarks.popitem(last=False)
         try:
             if hasattr(client, "last_activity"):
                 client.last_activity = int(time.time())
         except (AttributeError, TypeError):
             pass
+
+    @classmethod
+    def _fallback_key(cls, client) -> tuple:
+        return (id(client), cls._client_key(client))
 
     @staticmethod
     def _client_key(client):

@@ -240,6 +240,15 @@ async def test_app_name_with_a_split_character_round_trips_with_a_nul():
     contact = bridge.add_update_contact.call_args.args[0]
     field = _encode_contact_fields(contact)[32 + 3 + MAX_PATH_SIZE :][:32]
     assert field[31] == 0
+    assert field == b"A" * 30 + bytes(2)  # the split character is dropped whole
+
+
+@pytest.mark.asyncio
+async def test_app_name_split_emoji_keeps_the_preceding_bytes():
+    server, bridge, _ = _server()
+    raw = b"B" * 28 + "\U0001F600".encode()  # 4-byte emoji, cut after 3
+    await server._cmd_add_update_contact(_contact_frame(bytes(range(1, 33)), raw))
+    assert bridge.add_update_contact.call_args.args[0].name == "B" * 28
 
 
 def test_transient_store_refuses_an_all_zero_key():
@@ -248,3 +257,46 @@ def test_transient_store_refuses_an_all_zero_key():
     store = ContactStore(max_contacts=5)
     assert store.add_transient(Contact(public_key=bytes(32), adv_type=ADV_TYPE_NONE)) is False
     assert store.get_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_no_flood_ack_retry_after_stop():
+    bridge, teacher = _bridge_with_teacher()
+    bridge._cancel_remote_cli_replies()  # what stop() does first
+    bridge._track_pending_ack(9, recipient_key=bytes([2] * 32))
+
+    assert await bridge._try_confirm_send(9, packet=_ack_packet(ROUTE_TYPE_FLOOD, 9)) is True
+    teacher.maybe_teach_from_flood_reply.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_teach_releases_its_cooldown():
+    from openhop_core.node.handlers.return_path import ReturnPathTeacher
+
+    teacher = ReturnPathTeacher.__new__(ReturnPathTeacher)
+    teacher._last_taught = {b"k": 123.0}
+
+    async def slow_settle(_s):
+        await asyncio.sleep(10)
+
+    teacher._settle = slow_settle
+    task = asyncio.ensure_future(
+        teacher._dispatch_teach(
+            key=b"k",
+            previous_cooldown=None,
+            dest_hash=1,
+            secret=b"s",
+            embedded_path=b"",
+            embedded_len_byte=0,
+            out_path=b"",
+            out_path_len=0,
+            reason="t",
+            hash_key=None,
+            settle_s=3.0,
+        )
+    )
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert b"k" not in teacher._last_taught

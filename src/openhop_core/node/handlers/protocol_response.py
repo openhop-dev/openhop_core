@@ -227,11 +227,15 @@ class ProtocolResponseHandler:
         self.return_path_teacher.set_injector(injector)
 
     async def wait_for_pending_reciprocals(self) -> None:
-        """Await queued reciprocal PATH transmissions (shutdown/tests)."""
+        """Await queued reciprocal PATH transmissions and return-path teaches
+        (shutdown/tests)."""
         while self._pending_reciprocals:
             pending = tuple(self._pending_reciprocals)
             await asyncio.gather(*pending, return_exceptions=True)
             self._pending_reciprocals.difference_update(pending)
+        teacher = getattr(self, "return_path_teacher", None)
+        if teacher is not None:
+            await teacher.wait_for_pending()
 
     def cancel_pending_reciprocals(self) -> None:
         """Cancel reciprocal PATH transmissions and return-path teaches that

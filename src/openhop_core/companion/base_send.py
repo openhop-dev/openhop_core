@@ -1771,6 +1771,8 @@ class _SendOpsMixin:
         only queues the send here; its task is cancelled on stop(). Its
         per-contact cooldown also spaces these retries, as for every teach.
         """
+        if getattr(self, "_remote_cli_closed", False):
+            return  # stopped: transmit nothing further
         try:
             if not packet.is_route_flood():
                 return

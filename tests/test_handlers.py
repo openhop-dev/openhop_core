@@ -2172,6 +2172,13 @@ class TestProtocolRequestHandler:
         assert slotted.last_activity > 0
         assert (await handler(build_req(1000))).response is None  # same timestamp: replay
 
+        # A new entry for the same peer starts at zero, like a new firmware slot.
+        fresh = Slotted()
+        for name in Slotted.__slots__:
+            setattr(fresh, name, getattr(slotted, name))
+        handler.get_clients_fn = lambda _h: [fresh]
+        assert (await handler(build_req(5))).response is not None
+
     def test_unknown_replay_mode_is_refused(self):
         with pytest.raises(ValueError):
             ProtocolRequestHandler(self.local_identity, self.contacts, replay_mode="sensor")
