@@ -4,7 +4,6 @@ Protocol request handler for authenticated client requests.
 Handles REQ packets and sends RESPONSE packets with requested data.
 """
 
-import inspect
 import struct
 import time
 from typing import Callable, Optional
@@ -15,6 +14,7 @@ from openhop_core.protocol.crypto import CryptoUtils
 from openhop_core.protocol.packet_utils import PathUtils
 from openhop_core.protocol.region_map import apply_reply_scope
 
+from ...util.callbacks import accepts_keyword
 from .result import HandlerResult
 
 # Request type codes (matching C++ implementation)
@@ -91,6 +91,9 @@ class ProtocolRequestHandler:
         self.log = log_fn if log_fn else lambda msg: None
         self.replay_mode = replay_mode
         self.on_request_accepted = on_request_accepted
+        # Watermarks for client objects that cannot take a last_req_timestamp
+        # attribute (e.g. a __slots__ class), keyed by public key.
+        self._req_watermarks: dict = {}
 
     async def __call__(self, packet) -> HandlerResult:
         """
@@ -275,7 +278,9 @@ class ProtocolRequestHandler:
         (``ClientInfo::last_req_timestamp``): zero for a new or reloaded entry,
         and untouched by a later login.
         """
-        ts = getattr(client, "last_req_timestamp", 0)
+        ts = getattr(client, "last_req_timestamp", None)
+        if ts is None:
+            ts = self._req_watermarks.get(self._client_key(client), 0)
         try:
             return int(ts) if ts is not None else 0
         except (TypeError, ValueError):
@@ -283,22 +288,36 @@ class ProtocolRequestHandler:
 
     def _advance_client_watermark(self, client, timestamp: int) -> None:
         """Advance the replay watermark (and last_activity) after a valid REQ."""
+        # Monotonic: the watermark must never move backwards, even if another
+        # accepted request advanced it between our replay check and this write.
+        watermark = max(self._get_last_req_ts(client), timestamp)
         try:
-            # Monotonic: the watermark must never move backwards, even if
-            # another accepted request advanced it between our replay check
-            # and this write.
-            client.last_req_timestamp = max(self._get_last_req_ts(client), timestamp)
+            client.last_req_timestamp = watermark
+        except (AttributeError, TypeError):
+            key = self._client_key(client)
+            if key is not None:
+                self._req_watermarks[key] = watermark
+        try:
             if hasattr(client, "last_activity"):
                 client.last_activity = int(time.time())
-        except Exception:
+        except (AttributeError, TypeError):
             pass
 
     @staticmethod
+    def _client_key(client):
+        ident = getattr(client, "id", None)
+        if ident is not None and hasattr(ident, "get_public_key"):
+            return bytes(ident.get_public_key())
+        pk = getattr(client, "public_key", None)
+        if isinstance(pk, str):
+            return bytes.fromhex(pk)
+        return bytes(pk) if pk is not None else None
+
+    @staticmethod
     def _wants_packet(handler) -> bool:
-        try:
-            return "packet" in inspect.signature(handler).parameters
-        except (TypeError, ValueError):
-            return False
+        # Opted in only when ``packet`` is a keyword beyond (client, timestamp,
+        # data): a legacy handler naming its data argument "packet" is not.
+        return accepts_keyword(handler, "packet", positional=3)
 
     async def _handle_request(
         self, client, timestamp: int, req_type: int, req_data: bytes, packet=None

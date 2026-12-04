@@ -2144,6 +2144,34 @@ class TestProtocolRequestHandler:
         assert accepted == [1000, 1000]
         assert client.last_req_timestamp == 1000
 
+    @pytest.mark.asyncio
+    async def test_slotted_client_without_req_watermark_keeps_replay_protection(self):
+        from openhop_core.node.handlers.protocol_request import REQ_TYPE_GET_STATUS
+
+        handler, client, build_req = self._req_handler_with_client(
+            request_handlers={REQ_TYPE_GET_STATUS: lambda c, ts, d: b"\x01"}
+        )
+
+        class Slotted:
+            __slots__ = (
+                "id",
+                "public_key",
+                "shared_secret",
+                "last_timestamp",
+                "last_activity",
+                "out_path",
+                "out_path_len",
+            )
+
+        slotted = Slotted()
+        for name in Slotted.__slots__:
+            setattr(slotted, name, getattr(client, name))
+        handler.get_clients_fn = lambda _h: [slotted]
+
+        assert (await handler(build_req(1000))).response is not None
+        assert slotted.last_activity > 0
+        assert (await handler(build_req(1000))).response is None  # same timestamp: replay
+
     def test_unknown_replay_mode_is_refused(self):
         with pytest.raises(ValueError):
             ProtocolRequestHandler(self.local_identity, self.contacts, replay_mode="sensor")
@@ -3115,3 +3143,24 @@ class TestSignedPlainMessages:
         # Firmware: sha256(decrypted[0 : 9 + strlen(text)] || our pubkey)[:4]
         expected = CryptoUtils.sha256(plaintext + self.local_identity.get_public_key())[:4]
         assert bytes(ack_packet.payload) == expected
+
+
+@pytest.mark.asyncio
+async def test_legacy_request_handler_naming_its_data_packet_still_works():
+    from openhop_core.node.handlers.protocol_request import (
+        REQ_TYPE_GET_STATUS,
+        ProtocolRequestHandler,
+    )
+
+    seen = []
+
+    def legacy(client, ts, packet):
+        seen.append(packet)
+        return b"\x01"
+
+    handler = ProtocolRequestHandler(
+        LocalIdentity(), MockContactBook(), request_handlers={REQ_TYPE_GET_STATUS: legacy}
+    )
+    out = await handler._handle_request(object(), 5, REQ_TYPE_GET_STATUS, b"data", packet=Packet())
+    assert seen == [b"data"]
+    assert out == b"\x05\x00\x00\x00\x01"

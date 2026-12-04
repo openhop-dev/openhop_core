@@ -16,18 +16,26 @@ from typing import Any, Awaitable, Callable, Optional
 AckReceivedCallback = Callable[[int], "Awaitable[Optional[bool]] | Optional[bool]"]
 
 
-def accepts_keyword(callback: Callable[..., Any], name: str) -> bool:
-    """Whether ``callback`` declares a parameter called ``name``.
+def accepts_keyword(callback: Callable[..., Any], name: str, positional: int = 1) -> bool:
+    """Whether ``callback`` takes ``name`` as a keyword *besides* its usual arguments.
 
-    Only an explicit parameter counts: a ``**kwargs`` wrapper keeps the call
-    shape it had before the keyword existed.
+    ``positional`` is how many positional arguments the caller always passes.
+    The parameter must be declared explicitly (a ``**kwargs`` wrapper keeps its
+    old call shape) and must not be one of those positional slots: a legacy
+    callback whose own argument happens to be called ``name`` is not opted in.
     """
     try:
-        params = inspect.signature(callback).parameters
+        sig = inspect.signature(callback)
     except (TypeError, ValueError):
         return False
-    param = params.get(name)
-    return param is not None and param.kind in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY)
+    param = sig.parameters.get(name)
+    if param is None or param.kind not in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY):
+        return False
+    try:
+        sig.bind(*([None] * positional), **{name: None})
+    except TypeError:
+        return False
+    return True
 
 
 async def invoke_maybe_awaitable(callback: Callable[..., Any], *args: Any) -> Any:
