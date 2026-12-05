@@ -1056,6 +1056,29 @@ class TestTextMessageHandler:
         assert bytes(ack.payload) == expected
 
     @pytest.mark.asyncio
+    async def test_server_flood_ack_keeps_the_request_hash_width(self):
+        packet, _expected = self._server_ack_dm(flood=True)
+        packet.path = bytearray(b"\x01\x02\x03")
+        packet.path_len = PathUtils.encode_path_len(3, 1)
+
+        await self.handler(packet)
+        await self._wait_for_sends(1)
+
+        ack = self.send_packet_fn.call_args_list[0].args[0]
+        assert PathUtils.get_path_hash_size(ack.path_len) == 3
+
+    @pytest.mark.asyncio
+    async def test_server_mode_does_not_log_the_text(self):
+        """A legacy `set ro.password ...` command must not reach the log."""
+        self.handler.log = MagicMock()
+        packet, _expected = self._server_ack_dm(flood=False, text="set password hunter2")
+
+        await self.handler(packet)
+
+        logged = " ".join(str(c.args[0]) for c in self.handler.log.call_args_list)
+        assert "hunter2" not in logged
+
+    @pytest.mark.asyncio
     async def test_server_ack_is_plain_only(self):
         self.handler._server_acks = True
         packet, _sender = self._typed_dm(TXT_TYPE_SIGNED_PLAIN, flood=False, text="hi")

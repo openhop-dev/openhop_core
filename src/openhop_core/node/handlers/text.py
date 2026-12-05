@@ -246,6 +246,16 @@ class TextMessageHandler(BaseHandler):
             # a path-less direct ACK would not be relayed past direct neighbours). The
             # dispatcher applies flood scope at send time.
             ack_packet = PacketBuilder.create_ack_from_bytes(ack_hash, route_type="flood")
+            if self._server_acks:
+                # sendFloodReply(ack, TXT_ACK_DELAY, packet->getPathHashSize()):
+                # a server floods its ACK at the request's hash width.
+                in_path_len = getattr(packet, "path_len", 0) or 0
+                in_hash_size = (
+                    PathUtils.get_path_hash_size(in_path_len)
+                    if PathUtils.is_valid_path_len(in_path_len)
+                    else 1
+                )
+                ack_packet.apply_path_hash_mode(in_hash_size - 1, mark_applied=True)
             # Firmware sendAckTo with OUT_PATH_UNKNOWN floods the ACK at TXT_ACK_DELAY.
             # Scope the discrete flood ACK to the request's region.
             apply_reply_scope(ack_packet, packet)
@@ -495,7 +505,12 @@ class TextMessageHandler(BaseHandler):
         # is not message content and must not be delivered to the app.
         visible_len = self._text_len(message_body)
         decoded_msg = message_body[:visible_len].decode("utf-8", "replace")
-        self.log(f"Received TXT_MSG: {decoded_msg}")
+        if self._server_acks:
+            # A server's text is a post or an admin command that may carry a
+            # password; its owner logs what it may show.
+            self.log(f"Received TXT_MSG ({visible_len} bytes)")
+        else:
+            self.log(f"Received TXT_MSG: {decoded_msg}")
 
         # Publish the text, its type and the sender's timestamp before any branch
         # below can return, so every caller sees the same shape whether or not
