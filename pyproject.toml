@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openhop_core"
-version = "1.1.4.dev10"
+version = "1.1.4.dev11"
 authors = [
     {name = "Rightup", email = "rightup@openhop.dev"},
 ]
@@ -63,7 +63,7 @@ dev = [
     "isort>=5.12.0",
     "flake8>=7.1.1",
     "mypy>=1.0.0",
-    "pre-commit>=3.0.0",
+    "pre-commit>=3.2.0",
 ]
 all = ["openhop_core[hardware,websocket,dev]"]
 

@@ -67,6 +67,7 @@ from .protocol_constants import (
     MAX_LORA_PAYLOAD,
     PROTO_SYNC,
     RADIO_CONFIG_FMT,
+    RADIO_CONFIG_SIZE,
     STATUS_RESP_FMT,
     STATUS_RESP_SIZE,
     build_cad_params_payload,
@@ -134,6 +135,7 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
         self.spreading_factor = spreading_factor
         self.coding_rate = coding_rate
         self.tx_power = tx_power
+        self.tx_power_actual: Optional[int] = None
         self.sync_word = sync_word
         self.preamble_length = preamble_length
 
@@ -463,7 +465,8 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
         return {
             "initialized": self._initialized,
             "frequency": self.frequency,
-            "tx_power": self.tx_power,
+            "tx_power": self.tx_power_actual if self.tx_power_actual is not None else self.tx_power,
+            "tx_power_requested": self.tx_power,
             "spreading_factor": self.spreading_factor,
             "bandwidth": self.bandwidth,
             "coding_rate": self.coding_rate,
@@ -648,6 +651,18 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
                 return True
         return False
 
+    def _record_config_response(self, payload: bytes) -> bool:
+        """Record modem-reported power without overwriting the requested setting."""
+        if len(payload) < RADIO_CONFIG_SIZE:
+            logger.warning("Invalid CONFIG_RESP length: %d", len(payload))
+            return False
+        self.tx_power_actual = struct.unpack_from(RADIO_CONFIG_FMT, payload)[4]
+        if self.tx_power_actual != self.tx_power:
+            logger.info(
+                "Modem TX power: %ddBm (requested %ddBm)", self.tx_power_actual, self.tx_power
+            )
+        return True
+
     def _apply_config_sync(self) -> bool:
         payload = struct.pack(
             RADIO_CONFIG_FMT,
@@ -670,10 +685,12 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
                 continue
             cmd, payload = resp
             if cmd == CMD_CONFIG_RESP:
+                if not self._record_config_response(payload):
+                    return False
                 logger.info(
                     f"Radio configured: {self.frequency / 1e6:.1f}MHz "
                     f"SF{self.spreading_factor} BW{self.bandwidth / 1000:.0f}kHz "
-                    f"{self.tx_power}dBm sync=0x{self.sync_word:04X} "
+                    f"{self.tx_power_actual}dBm sync=0x{self.sync_word:04X} "
                     f"pre={self.preamble_length}"
                 )
                 if not self._apply_cad_config_sync():
@@ -1107,6 +1124,14 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
             logger.error(f"Cross-thread config push error: {e}", exc_info=True)
             return False
 
+    async def _send_config_live(self, payload: bytes):
+        response = await self._send_command(
+            CMD_SET_CONFIG, payload, expect_cmd=CMD_CONFIG_RESP, timeout=5.0
+        )
+        if response is None or not self._record_config_response(response):
+            return None
+        return response
+
     def _push_config_live(self, changed: str) -> bool:
         if not self._initialized:
             return True
@@ -1123,10 +1148,10 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
             self.preamble_length,
         )
         ok = self._run_async_safe(
-            self._send_command(CMD_SET_CONFIG, payload, expect_cmd=CMD_CONFIG_RESP, timeout=5.0),
+            self._send_config_live(payload),
             wait_timeout=6.0,
         )
-        logger.info(f"Live config push ({changed}): {'OK' if ok else 'TIMEOUT'}")
+        logger.info(f"Live config push ({changed}): {'OK' if ok else 'FAILED'}")
         return ok
 
     def set_frequency(self, frequency: int) -> bool:

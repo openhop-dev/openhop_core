@@ -1236,7 +1236,7 @@ class _SendOpsMixin:
         """Adaptive response timeout (seconds) for a request packet.
 
         Mirrors firmware calcFloodTimeoutMillisFor / calcDirectTimeoutMillisFor
-        using the radio's SF/BW/CR and the packet's on-air length, so a lost
+        using the radio's SF/BW/CR/preamble and the packet's on-air length, so a lost
         round-trip is retried on a ~3s cadence instead of a fixed 10-15s wait.
         """
         try:
@@ -1248,6 +1248,7 @@ class _SendOpsMixin:
                 sf=int(getattr(self.prefs, "spreading_factor", 10)),
                 bw_hz=int(getattr(self.prefs, "bandwidth_hz", 250000)),
                 cr=int(getattr(self.prefs, "coding_rate", 5)),
+                preamble_symbols=int(self._radio_config.get("preamble_length", 8)),
             )
             return ms / 1000.0
         except Exception:

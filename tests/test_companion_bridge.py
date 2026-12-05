@@ -1708,6 +1708,39 @@ class TestCompanionBridgeDeduplication:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    "preamble, direct_timeout, flood_timeout",
+    [
+        (None, 6.673, 3.948),  # Unspecified retains the 8-symbol fallback.
+        (8, 6.673, 3.948),
+        (16, 7.066, 4.210),
+        (32, 7.852, 4.735),
+    ],
+)
+def test_response_timeout_uses_configured_preamble(preamble, direct_timeout, flood_timeout):
+    config = {"spreading_factor": 7, "bandwidth": 62500, "coding_rate": 5}
+    if preamble is not None:
+        config["preamble_length"] = preamble
+    bridge = CompanionBridge(LocalIdentity(), MockPacketInjector(), radio_config=config)
+    contact = Contact(public_key=b"\x11" * 32, out_path_len=3)
+    pkt = Packet()
+    pkt.header = ROUTE_TYPE_DIRECT
+    pkt.path = bytearray([1, 2, 3])
+    pkt.path_len = 3
+    pkt.payload = bytearray(50)
+    pkt.payload_len = 50  # 55 bytes on air: header + path length + path + payload.
+
+    assert bridge._response_timeout_s(pkt, contact) == direct_timeout
+
+    pkt.header = ROUTE_TYPE_FLOOD
+    pkt.path.clear()
+    pkt.path_len = 0
+    pkt.payload = bytearray(53)
+    pkt.payload_len = 53  # Keep the flood packet's on-air length at 55 bytes.
+
+    assert bridge._response_timeout_s(pkt, contact) == flood_timeout
+
+
 @pytest.mark.asyncio
 class TestRequestTimeoutCap:
     """The `timeout` argument caps the total wait across retries."""
