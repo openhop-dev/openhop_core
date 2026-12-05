@@ -954,7 +954,8 @@ class ReturnPathTeacher:
             teach.header = (teach.header & ~PH_ROUTE_MASK) | ROUTE_TYPE_DIRECT
             teach.set_path(out_path, out_path_len)
             state["injecting"] = True
-            await self._injector(teach)
+            if await self._injector(teach) is False:
+                raise RuntimeError("packet injector rejected the teach")
         except Exception as e:
             self._restore_cooldown(key, previous_cooldown, claim)
             self._log(f"[ReturnPath] Failed to send teach to 0x{dest_hash:02X}: {e}")
