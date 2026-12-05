@@ -841,7 +841,8 @@ class ProtocolResponseHandler:
             # Sanity-check key fields to avoid misidentifying non-stats data
             # (e.g. neighbor list binary data parsed as RepeaterStats produces
             # batt=22mV, rssi=-27844, which are obviously invalid).
-            if batt_milli_volts > 20000:  # > 20V is unreasonable
+            # A 24 V pack reads above 25 V, so the ceiling sits above that.
+            if batt_milli_volts > 60000:  # > 60 V is unreasonable
                 return None
             if last_rssi < -200 or last_rssi > 0:  # RSSI always negative, > -200 dBm
                 return None

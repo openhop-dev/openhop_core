@@ -1,6 +1,7 @@
 """MeshCore room servers answer GET_STATUS with a 52-byte ServerStats."""
 
 import struct
+
 from openhop_core.node.handlers.protocol_response import ProtocolResponseHandler
 from openhop_core.protocol.constants import CONTACT_TYPE_REPEATER, CONTACT_TYPE_ROOM_SERVER
 
@@ -43,3 +44,17 @@ def test_unknown_peer_defaults_to_repeater_layout():
     data = b"\x01\x02\x03\x04" + struct.pack("<HHhhIIIIIIIIHhHHII", *COMMON, 99, 5)
     ok, _, parsed = _bare(_handler())._parse_protocol_response(data)
     assert ok and parsed["n_recv_errors"] == 5
+
+
+def test_status_from_a_24_volt_node_is_kept():
+    """[fails pre-fix] A 24 V pack reports about 25,200 mV in its uint16 field."""
+    data = (
+        b"\x01\x02\x03\x04"
+        + struct.pack("<HHhhIIIIIIIIHhHHHH", 25200, *COMMON[1:], 7, 9)
+        + bytes(8)
+    )
+    ok, _, parsed = _bare(_handler())._parse_protocol_response(
+        data, peer_type=CONTACT_TYPE_ROOM_SERVER
+    )
+    assert ok and parsed["type"] == "stats"
+    assert parsed["batt_milli_volts"] == 25200
