@@ -23,21 +23,21 @@ def _header_crc(radio, on: bool):
     radio.lora.readRegister.return_value = [0x10 if on else 0x00]
 
 
-async def _rx_cycle(radio, irq_flags, payload=b"data", callback=None):
+async def _finish_rx_cycle(radio):
+    def stop_after_rearm(_mode):
+        radio._initialized = False
+
+    radio.lora.request.side_effect = stop_after_rearm
+    await asyncio.wait_for(radio._rx_irq_task, timeout=1)
+
+
+async def _rx_cycle(radio, irq_flags, payload=b"data"):
     received = []
-    radio.set_rx_callback(callback or received.append)
-    task = asyncio.get_running_loop().create_task(radio._rx_irq_background_task())
-    radio._last_irq_status = irq_flags
+    radio.set_rx_callback(received.append)
     radio.lora.getRxBufferStatus.return_value = (len(payload), 0x80)
     radio.lora.readBuffer.return_value = list(payload)
-    radio._rx_done_event.set()
-    await asyncio.sleep(0.1)
-    radio._initialized = False
-    task.cancel()
-    try:
-        await task
-    except (asyncio.CancelledError, Exception):
-        pass
+    _conc._inject_irq(radio, irq_flags)
+    await _finish_rx_cycle(radio)
     return received
 
 
@@ -74,7 +74,7 @@ async def test_crc_error_path_does_not_read_the_header_flag(radio):
 async def test_pre_tx_drain_applies_the_same_rule(radio, crc_on, delivered):
     _header_crc(radio, crc_on)
     received = []
-    radio.set_rx_callback(received.append)
+    radio.rx_callback = received.append
     radio._pending_rx_irq_status = IRQ_RX_DONE
     radio.lora.getRxBufferStatus.return_value = (3, 0x80)
     radio.lora.readBuffer.return_value = list(b"abc")
@@ -104,14 +104,7 @@ async def test_drain_then_rx_task_handles_the_event_once(radio, crc_on):
 
     await radio._drain_pending_rx_irq_before_buffer_reuse()
     radio._rx_done_event.set()  # a wake-up that raced the drain
-    task = asyncio.get_running_loop().create_task(radio._rx_irq_background_task())
-    await asyncio.sleep(0.1)
-    radio._initialized = False
-    task.cancel()
-    try:
-        await task
-    except (asyncio.CancelledError, Exception):
-        pass
+    await _finish_rx_cycle(radio)
 
     assert received == ([b"abc"] if crc_on else [])
     assert radio.crc_error_count == before + (0 if crc_on else 1)
