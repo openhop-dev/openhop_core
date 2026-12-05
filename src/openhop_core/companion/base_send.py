@@ -1457,9 +1457,13 @@ class _SendOpsMixin:
         waiter = ResponseWaiter()
         request_tags: set[int] = set()
 
+        expect = "stats" if protocol_code == REQ_TYPE_GET_STATUS else None
+
         def _register_response_tag(request_tag: int) -> None:
             request_tags.add(request_tag)
-            proto_handler.set_response_callback(pub_key, request_tag, waiter.callback)
+            proto_handler.set_response_callback(
+                pub_key, request_tag, waiter.callback, expect=expect
+            )
 
         def _clear_response_tags() -> None:
             for request_tag in request_tags:

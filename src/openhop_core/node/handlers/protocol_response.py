@@ -182,6 +182,9 @@ class ProtocolResponseHandler:
         self._response_waiters: Dict[
             tuple[bytes, int], Callable[[bool, str, Dict[str, Any]], None]
         ] = {}
+        # What a waiter's request asked for, when its reply must be decoded as
+        # that rather than guessed from content ("stats" for GET_STATUS).
+        self._response_expect: Dict[tuple[bytes, int], str] = {}
         # Optional: decrypted payloads with tag+data (and optional path) passed as binary response.
         # Signature: (tag_bytes, response_data, path_info=None).
         self._binary_response_callback: Optional[Callable[..., Any]] = None
@@ -255,13 +258,26 @@ class ProtocolResponseHandler:
         contact_pubkey: bytes,
         request_tag: int,
         callback: Callable[[bool, str, Dict[str, Any]], None],
+        expect: Optional[str] = None,
     ) -> None:
-        """Set a callback for one contact's reflected request tag."""
-        self._response_waiters[(bytes(contact_pubkey), request_tag & 0xFFFFFFFF)] = callback
+        """Set a callback for one contact's reflected request tag.
+
+        ``expect="stats"`` decodes the matched reply as the peer's status
+        struct. Content sniffing cannot tell it from telemetry: a battery near
+        29.7 V starts the struct with the CayenneLPP voltage signature.
+        """
+        key = (bytes(contact_pubkey), request_tag & 0xFFFFFFFF)
+        self._response_waiters[key] = callback
+        if expect:
+            self._response_expect[key] = expect
+        else:
+            self._response_expect.pop(key, None)
 
     def clear_response_callback(self, contact_pubkey: bytes, request_tag: int) -> None:
         """Clear one contact-and-tag response waiter."""
-        self._response_waiters.pop((bytes(contact_pubkey), request_tag & 0xFFFFFFFF), None)
+        key = (bytes(contact_pubkey), request_tag & 0xFFFFFFFF)
+        self._response_waiters.pop(key, None)
+        self._response_expect.pop(key, None)
 
     def set_binary_response_callback(self, callback: Callable[..., Any]) -> None:
         """Set callback for binary responses. (tag_bytes, response_data, path_info=None).
@@ -321,6 +337,7 @@ class ProtocolResponseHandler:
             ):
                 response_tag = int.from_bytes(response_payload[:4], "little")
                 callback = self._response_waiters.pop((matched_contact_pubkey, response_tag), None)
+                self._response_expect.pop((matched_contact_pubkey, response_tag), None)
                 if callback is not None:
                     response_claimed = True
                     if parsed_data.get("type") == "telemetry":
@@ -669,9 +686,20 @@ class ProtocolResponseHandler:
                     shared_secret=shared_secret,
                 )
 
-            success, text, parsed = self._parse_protocol_response(
-                response_data, peer_type=getattr(_contact, "type", None)
-            )
+            peer_type = getattr(_contact, "type", None)
+            parsed_as_expected = None
+            if response_payload is not None and len(response_payload) >= 4:
+                expect = self._response_expect.get(
+                    (bytes(contact_pubkey), int.from_bytes(response_payload[:4], "little"))
+                )
+                if expect == "stats":
+                    parsed_as_expected = self._parse_stats_reply(response_data, peer_type)
+            if parsed_as_expected is not None:
+                success, text, parsed = parsed_as_expected
+            else:
+                success, text, parsed = self._parse_protocol_response(
+                    response_data, peer_type=peer_type
+                )
             return success, text, parsed, decrypted, contact_pubkey, response_payload
 
         # Log once per packet: no contact or HMAC failed for every matching contact
@@ -686,6 +714,18 @@ class ProtocolResponseHandler:
                 f"(tried {len(contacts_tried)} contact(s). Repeater PATH uses same ECDH as login)"
             )
         return False, "Decryption failed: Invalid HMAC", {}, None, None, None
+
+    def _parse_stats_reply(
+        self, data: bytes, peer_type: Optional[int]
+    ) -> Optional[tuple[bool, str, Dict[str, Any]]]:
+        """Decode a reply to GET_STATUS as the peer's stats struct, or None."""
+        stats_result = self._parse_stats_response(data, room=peer_type == CONTACT_TYPE_ROOM_SERVER)
+        if not stats_result:
+            return None
+        result_dict = stats_result["raw"]
+        result_dict["type"] = "stats"
+        result_dict["raw_bytes"] = stats_result["raw_bytes"]
+        return True, stats_result["formatted"], result_dict
 
     def _parse_protocol_response(
         self, data: bytes, peer_type: Optional[int] = None
