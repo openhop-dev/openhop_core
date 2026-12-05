@@ -32,6 +32,7 @@ import contextlib
 import random
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 
 import pytest
@@ -436,6 +437,98 @@ class TestIrqSuppressionDuringTx:
 
 class TestIrqTrampoline:
     """_irq_trampoline schedules the real handler on the event loop."""
+
+    @pytest.fixture
+    def level_irq_pin(self):
+        from openhop_core.hardware.ch341.ch341_gpio_manager import CH341GPIOPin
+
+        pin = CH341GPIOPin(None, 6, is_output=False)
+        pin._interrupt_edge = "high"
+        return pin
+
+    async def test_asserted_irq_does_not_queue_duplicate_handlers(self, radio, level_irq_pin):
+        radio.irq_pin = level_irq_pin
+        handled = []
+        radio._handle_interrupt = lambda: handled.append(True)
+
+        for _ in range(100):
+            radio._irq_trampoline()
+        await asyncio.sleep(0)
+        assert handled == [True]
+
+        # A subsequent assertion must still be serviced after the queued call ran.
+        radio._irq_trampoline()
+        await asyncio.sleep(0)
+        assert handled == [True, True]
+
+    async def test_failed_irq_scheduling_does_not_block_later_interrupts(
+        self, radio, level_irq_pin
+    ):
+        radio.irq_pin = level_irq_pin
+        handled = []
+        radio._handle_interrupt = lambda: handled.append(True)
+        with patch.object(
+            radio._event_loop, "call_soon_threadsafe", side_effect=RuntimeError("schedule failed")
+        ):
+            radio._irq_trampoline()
+
+        radio._irq_trampoline()
+        await asyncio.sleep(0)
+        assert handled == [True]
+
+    async def test_native_gpio_edges_are_not_coalesced(self, radio):
+        radio.irq_pin = SimpleNamespace(_interrupt_edge="rising")
+        handled = []
+        radio._handle_interrupt = lambda: handled.append(True)
+        radio._irq_trampoline()
+        radio._irq_trampoline()
+        await asyncio.sleep(0)
+        assert handled == [True, True]
+
+    async def test_closed_loop_does_not_leave_level_irq_dispatch_blocked(
+        self, radio, level_irq_pin
+    ):
+        radio.irq_pin = level_irq_pin
+        handled = []
+        radio._handle_interrupt = lambda: handled.append(True)
+        abandoned_loop = asyncio.new_event_loop()
+        radio._event_loop = abandoned_loop
+        try:
+            radio._irq_trampoline()
+        finally:
+            abandoned_loop.close()  # Discards the callback without running its finally.
+
+        radio._event_loop = asyncio.get_running_loop()
+        radio._irq_trampoline()
+        await asyncio.sleep(0)
+        assert handled == [True]
+
+    @pytest.mark.parametrize("handler_fails", [False, True])
+    async def test_irq_signals_backend_completion_after_handler(self, radio, handler_fails):
+        events = []
+        errors = []
+        radio.irq_pin = SimpleNamespace(
+            begin_irq_dispatch=lambda _loop: lambda: events.append("complete")
+        )
+
+        def handle_irq():
+            events.append("handler")
+            if handler_fails:
+                raise RuntimeError("handler failed")
+
+        radio._handle_interrupt = handle_irq
+        loop = asyncio.get_running_loop()
+        previous = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, context: errors.append(context["exception"]))
+        try:
+            radio._irq_trampoline()
+            assert events == []
+            await asyncio.sleep(0)
+        finally:
+            loop.set_exception_handler(previous)
+
+        assert events == ["handler", "complete"]
+        assert len(errors) == int(handler_fails)
 
     async def test_trampoline_does_not_call_handler_inline(self, radio):
         called = []
