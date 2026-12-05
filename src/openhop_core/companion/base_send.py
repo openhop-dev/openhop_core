@@ -55,6 +55,7 @@ from .timing import (
 
 logger = logging.getLogger("CompanionBase")
 
+
 # Frame-server clients own login retry timing from the timeout in RESP_CODE_SENT.
 # Keep one authenticated-response waiter alive across those retries so a slow
 # flood reply can still complete login. This is deliberately longer than one
@@ -460,7 +461,7 @@ class _SendOpsMixin:
                         packet_hash=packet_hash,
                     ),
                 )
-                self._track_pending_ack(ack_crc)
+                self._track_pending_ack(ack_crc, recipient_key=pub_key)
             if effective_wait_ack:
                 success = await self._send_packet(pkt, wait_for_ack=True, expected_crc=ack_crc)
                 if success:
@@ -1457,9 +1458,13 @@ class _SendOpsMixin:
         waiter = ResponseWaiter()
         request_tags: set[int] = set()
 
+        expect = "stats" if protocol_code == REQ_TYPE_GET_STATUS else None
+
         def _register_response_tag(request_tag: int) -> None:
             request_tags.add(request_tag)
-            proto_handler.set_response_callback(pub_key, request_tag, waiter.callback)
+            proto_handler.set_response_callback(
+                pub_key, request_tag, waiter.callback, expect=expect
+            )
 
         def _clear_response_tags() -> None:
             for request_tag in request_tags:
@@ -1725,7 +1730,7 @@ class _SendOpsMixin:
         finally:
             text_handler.unregister_command_response(target_key, _response_cb)
 
-    def _track_pending_ack(self, ack_crc: int) -> None:
+    def _track_pending_ack(self, ack_crc: int, recipient_key: Optional[bytes] = None) -> None:
         """Record a pending expected ACK with its send time (send_confirmed).
 
         Bounded circular table (firmware expected_ack_table): when full, the
@@ -1735,21 +1740,59 @@ class _SendOpsMixin:
         # Re-inserting refreshes both position and send time for a resend.
         self._pending_ack_crcs.pop(ack_crc, None)
         self._pending_ack_crcs[ack_crc] = time.monotonic()
+        recipients = self._pending_ack_recipients
+        recipients.pop(ack_crc, None)
+        if recipient_key is not None:
+            recipients[ack_crc] = bytes(recipient_key)
         while len(self._pending_ack_crcs) > MAX_PENDING_ACK_CRCS:
-            self._pending_ack_crcs.popitem(last=False)  # evict oldest
+            evicted, _ = self._pending_ack_crcs.popitem(last=False)  # evict oldest
+            recipients.pop(evicted, None)
 
-    async def _try_confirm_send(self, crc: int) -> bool:
+    async def _try_confirm_send(self, crc: int, packet: Any = None) -> bool:
         """If CRC is pending, discard it and fire send_confirmed. Returns True if fired.
 
         Passes the round-trip time in milliseconds (now - send time), mirroring
         firmware processAck (trip_time = getMillis() - expected_ack_table[i].msg_sent).
         """
         sent_at = self._pending_ack_crcs.pop(crc, None)
+        recipient_key = self._pending_ack_recipients.pop(crc, None)
         if sent_at is None:
             return False
         trip_ms = max(0, int(round((time.monotonic() - sent_at) * 1000)))
+        # Queue the retry before the subscribers run: firmware schedules it as
+        # the ACK is matched, and a slow subscriber must not hold it back.
+        if packet is not None and recipient_key is not None:
+            await self._retry_return_path_after_flood_ack(packet, recipient_key)
         await self._fire_callbacks("send_confirmed", crc, trip_ms)
         return True
+
+    async def _retry_return_path_after_flood_ack(self, packet: Any, recipient_key: bytes) -> None:
+        """Re-teach our route when our ACK came back by flood (handleReturnPathRetry).
+
+        Firmware BaseChatMesh::onAckRecv: an ACK for one of our messages that
+        arrives flood-routed, from a contact we hold a direct path for, means the
+        peer never got our reciprocal path. Re-send it directly. The teacher
+        applies the same "known out_path" test and its own settle delay, and
+        only queues the send here; its task is cancelled on stop(). Its
+        per-contact cooldown also spaces these retries, as for every teach.
+        """
+        if getattr(self, "_remote_cli_closed", False):
+            return  # stopped: transmit nothing further
+        try:
+            if not packet.is_route_flood():
+                return
+        except Exception:
+            return
+        handler = self._get_protocol_response_handler()
+        teacher = getattr(handler, "return_path_teacher", None)
+        if teacher is None:
+            return
+        try:
+            await teacher.maybe_teach_from_flood_reply(
+                packet, recipient_key, recipient_key[0], reason="flood ACK"
+            )
+        except Exception as exc:
+            logger.warning("Return-path retry after a flood ACK failed: %s", exc)
 
     def sync_next_message(self) -> Optional[QueuedMessage]:
         """Pop and return the next queued message, or None."""

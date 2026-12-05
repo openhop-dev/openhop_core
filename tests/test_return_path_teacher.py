@@ -92,9 +92,10 @@ class _Injector:
     time) so tests can observe behaviour across the injector's await point.
     """
 
-    def __init__(self, fail=False, slow=False):
+    def __init__(self, fail=False, slow=False, refuse=False):
         self.packets = []
         self.fail = fail
+        self.refuse = refuse
         self._gate = asyncio.Event() if slow else None
 
     def release(self) -> None:
@@ -108,6 +109,8 @@ class _Injector:
                 await asyncio.wait_for(self._gate.wait(), timeout=2.0)
         if self.fail:
             raise RuntimeError("radio down")
+        if self.refuse:
+            return False
         self.packets.append(packet)
         return True
 
@@ -620,6 +623,21 @@ async def test_failed_inject_releases_cooldown_for_the_next_trigger():
     trigger, not muted for the cooldown window."""
     clock = {"t": 0.0}
     teacher = _teacher(injector=_Injector(fail=True), cooldown_s=5.0, time_fn=lambda: clock["t"])
+
+    await _teach_flood(teacher)
+
+    working = _Injector()
+    teacher.set_injector(working)
+    assert await _teach_flood(teacher) is True
+    assert len(working.packets) == 1
+
+
+@pytest.mark.asyncio
+async def test_teach_the_injector_refused_releases_the_cooldown():
+    """[fails pre-fix] An injector that answers False sent nothing, so the next
+    trigger must teach again rather than wait out the cooldown."""
+    clock = {"t": 0.0}
+    teacher = _teacher(injector=_Injector(refuse=True), cooldown_s=5.0, time_fn=lambda: clock["t"])
 
     await _teach_flood(teacher)
 

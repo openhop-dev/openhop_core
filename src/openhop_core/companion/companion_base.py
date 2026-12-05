@@ -145,6 +145,8 @@ class CompanionBase(
         # firmware expected_ack_table (AckTableEntry.msg_sent + ack): when full,
         # the oldest entry is evicted so a current send is never dropped.
         self._pending_ack_crcs: "OrderedDict[int, float]" = OrderedDict()
+        # Recipient public key per pending CRC, for the flood-ACK return-path retry.
+        self._pending_ack_recipients: "dict[int, bytes]" = {}
         # Fire-and-forget tasks kept alive until done (see _spawn_background_task)
         self._background_tasks: set[asyncio.Task] = set()
 
