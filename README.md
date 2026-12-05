@@ -158,6 +158,14 @@ cd openhop_core
 pip install -e .[dev]
 ```
 
+Install the Git checks with `pre-commit install`. On the `dev` branch, the
+version hook increments `.devN` in `pyproject.toml`, `src/openhop_core/__init__.py`
+and `tests/test_basic.py` when a commit has staged changes. Review and stage
+those three files, then retry the commit; retries keep the same version. A
+manual version bump is preserved. Other branches are unchanged. This runs on
+local commits; GitHub merges do not run local Git hooks.
+
+
 
 
 ## License
