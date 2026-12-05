@@ -139,3 +139,42 @@ def test_list_devices_returns_locations():
         {"vid": 0x1A86, "pid": 0x5512, "bus": 1, "address": 5, "serial_number": "A"},
         {"vid": 0x1A86, "pid": 0x5512, "bus": 2, "address": 9, "serial_number": "B"},
     ]
+
+
+@pytest.mark.parametrize("initially_high", [False, True])
+def test_irq_delivers_packet_when_low_between_header_and_rx_done_is_missed(initially_high):
+    """A latched RX_DONE must be serviced even when USB never samples IRQ LOW."""
+    from openhop_core.hardware.ch341.ch341_gpio_manager import CH341GPIOManager
+
+    chip = SimpleNamespace(flags=0x10 if initially_high else 0, reads=0)
+    delivered = []
+
+    def read_pin(_pin):
+        chip.reads += 1
+        if chip.reads > 5:
+            pin._stop_polling = True
+            return False
+        return bool(chip.flags)
+
+    def service_irq():
+        flags = chip.flags
+        chip.flags &= ~flags
+        if flags & 0x10:
+            # The radio completes the packet before the next USB GPIO sample:
+            # IRQ briefly went LOW, but every sampled value is still HIGH.
+            chip.flags |= 0x02
+        if flags & 0x02:
+            delivered.append(b"received packet")
+
+    chip.gpio_get = read_pin
+    chip.gpio_set_direction = lambda _pin, _output: None
+    manager = CH341GPIOManager(ch341_device=chip)
+    pin = manager.setup_interrupt_pin(6, callback=service_irq)
+    if not initially_high:
+        chip.flags = 0x10
+
+    with patch("openhop_core.hardware.ch341.ch341_gpio_manager.time.sleep"):
+        pin._poll_for_interrupt()
+
+    assert delivered == [b"received packet"]
+    assert chip.flags == 0

@@ -322,15 +322,37 @@ class SX1262Radio(LoRaRadio):
         if loop is None:
             return
 
+        begin_dispatch = getattr(getattr(self, "irq_pin", None), "begin_irq_dispatch", None)
+        on_complete = None
+        if callable(begin_dispatch):
+            on_complete = begin_dispatch(loop)
+            if on_complete is None:
+                return
+
         try:
-            loop.call_soon_threadsafe(self._handle_interrupt)
+            if on_complete is not None:
+                loop.call_soon_threadsafe(self._dispatch_interrupt, loop, on_complete)
+            else:
+                loop.call_soon_threadsafe(self._handle_interrupt)
         except RuntimeError as e:
+            if on_complete is not None:
+                on_complete()
             if "Event loop is closed" in str(e):
                 self._event_loop = None
                 return
             logger.error(f"IRQ trampoline runtime error: {e}", exc_info=True)
         except Exception as e:
+            if on_complete is not None:
+                on_complete()
             logger.error(f"IRQ trampoline error: {e}", exc_info=True)
+
+    def _dispatch_interrupt(self, loop, on_complete):
+        """Service an IRQ and notify its backend when dispatch has finished."""
+        try:
+            if self._event_loop is loop:
+                self._handle_interrupt()
+        finally:
+            on_complete()
 
     def _safe_radio_operation(
         self, operation_name: str, operation_func, success_msg: str = None

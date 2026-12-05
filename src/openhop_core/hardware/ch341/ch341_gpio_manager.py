@@ -50,6 +50,8 @@ class CH341GPIOPin:
         self._interrupt_callback = None
         self._polling_thread = None
         self._stop_polling = False
+        self._irq_dispatch_loop = None
+        self._irq_dispatch_lock = threading.Lock()
 
         # For INPUT pins we keep a cached last-read state so callers can get a value
         # even when the CH341 is busy with SPI.
@@ -120,7 +122,7 @@ class CH341GPIOPin:
 
         Args:
             callback: Function to call when interrupt triggers
-            edge: 'rising', 'falling', or 'both'
+            edge: 'rising', 'falling', 'both', or 'high' (latched IRQ)
         """
         if self.is_output:
             logger.error(f"Cannot enable interrupt on output pin {self.pin}")
@@ -141,6 +143,17 @@ class CH341GPIOPin:
         logger.info(f"IRQ callback registered for pin {self.pin} - polling will start after init")
         return True
 
+    def begin_irq_dispatch(self, loop):
+        """Return completion for one queued IRQ, or None while one is pending."""
+        if self._irq_dispatch_loop is not loop:
+            # A closed loop may discard its callback without signalling completion.
+            self._irq_dispatch_loop = loop
+            self._irq_dispatch_lock = threading.Lock()
+        dispatch_lock = self._irq_dispatch_lock
+        if not dispatch_lock.acquire(blocking=False):
+            return None
+        return dispatch_lock.release
+
     def start_polling(self):
         """Start the interrupt polling thread (call after radio init completes)"""
         if self._polling_thread is not None:
@@ -156,7 +169,7 @@ class CH341GPIOPin:
         return True
 
     def _poll_for_interrupt(self):
-        """Polling thread that checks pin state and triggers callback on configured edge."""
+        """Poll the configured edge, or service an asserted latched IRQ level."""
         poll_interval = 0.001  # 1ms polling interval
         iteration_count = 0
         interrupt_count = 0
@@ -191,8 +204,9 @@ class CH341GPIOPin:
                 # Detect edges. IMPORTANT: keep edge-detection state local to this thread.
                 edge = getattr(self, "_interrupt_edge", "rising")
 
-                if edge in ("rising", "both") and (
-                    self._poll_last_state is False and current_state is True
+                if current_state and (
+                    edge == "high"
+                    or (edge in ("rising", "both") and self._poll_last_state is False)
                 ):
                     interrupt_count += 1
                     if self._interrupt_callback:
@@ -402,7 +416,9 @@ class CH341GPIOManager:
 
         # Enable software interrupt polling if callback provided
         if callback:
-            if gpio_pin.enable_interrupt(callback, edge="rising"):
+            # SX126x DIO1 stays HIGH until its pending IRQs are acknowledged.
+            # USB polling can miss LOW between IRQs, so service the level.
+            if gpio_pin.enable_interrupt(callback, edge="high"):
                 logger.info(f"Interrupt polling enabled on CH341 GPIO {pin}")
             else:
                 logger.error(f"Failed to enable interrupt polling on pin {pin}")
