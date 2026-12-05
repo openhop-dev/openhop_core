@@ -1045,6 +1045,31 @@ class TestTextMessageHandler:
 
         assert self.send_packet_fn.call_count == 0
 
+    @pytest.mark.asyncio
+    async def test_deferred_ack_policy_coroutine_is_cancelled_at_its_deadline(self, monkeypatch):
+        """A policy coroutine the handler started must not outlive the ACK."""
+        from openhop_core.node.handlers import text as text_module
+
+        monkeypatch.setattr(text_module, "ACK_GATE_TIMEOUT_S", 0.05)
+        started, cancelled = asyncio.Event(), []
+
+        async def _policy_wait():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
+
+        self.handler._should_ack = lambda *_a: _policy_wait()
+        packet, _sender = self._typed_dm(TXT_TYPE_PLAIN, flood=False, text="hi")
+
+        await self.handler(packet)
+        await asyncio.sleep(1.0)
+
+        assert started.is_set() and cancelled == [True]
+        assert self.send_packet_fn.call_count == 0
+
     def _server_ack_dm(self, *, flood: bool, out_path=None, text="post"):
         self.handler._server_acks = True
         packet, sender = self._typed_dm(TXT_TYPE_PLAIN, flood=flood, text=text)

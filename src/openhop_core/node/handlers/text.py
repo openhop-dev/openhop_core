@@ -311,14 +311,33 @@ class TextMessageHandler(BaseHandler):
             self.log(f"ACK policy raised, withholding ACK: {e}")
             return False
         if inspect.isawaitable(decision):
-            # Shared by every ACK copy scheduled for this message.
-            return asyncio.ensure_future(decision)
+            # Shared by every ACK copy scheduled for this message, with one
+            # deadline. A coroutine becomes a task this handler owns and
+            # cancels at the deadline; a future stays the owner's.
+            owned = not asyncio.isfuture(decision)
+            gate = asyncio.ensure_future(decision)
+            loop = asyncio.get_running_loop()
+            gate_deadline = loop.time() + ACK_GATE_TIMEOUT_S
+
+            def _expire():
+                if owned and not gate.done():
+                    gate.cancel()
+
+            handle = loop.call_at(gate_deadline, _expire)
+            gate.add_done_callback(lambda _g: handle.cancel())
+            return gate, gate_deadline
         return bool(decision)
 
     async def _ack_gate_passes(self, gate) -> bool:
+        gate, deadline = gate
+        remaining = max(0.0, deadline - asyncio.get_running_loop().time())
         try:
-            return bool(await asyncio.wait_for(asyncio.shield(gate), ACK_GATE_TIMEOUT_S))
+            return bool(await asyncio.wait_for(asyncio.shield(gate), remaining))
         except asyncio.TimeoutError:
+            self.log("ACK decision not given in time, withholding ACK")
+        except asyncio.CancelledError:
+            if not gate.cancelled():
+                raise
             self.log("ACK decision not given in time, withholding ACK")
         except Exception as e:
             self.log(f"ACK decision failed, withholding ACK: {e}")
