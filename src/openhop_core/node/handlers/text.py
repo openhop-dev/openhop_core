@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 
 from ...protocol import CryptoUtils, Identity, Packet, PacketBuilder, PathUtils
 from ...protocol.constants import (
@@ -10,6 +11,7 @@ from ...protocol.constants import (
     TXT_TYPE_SIGNED_PLAIN,
 )
 from ...protocol.region_map import apply_reply_scope
+from ...protocol.text_guard import is_valid_utf8_text_and_padding
 from .base import BaseHandler
 from .result import HandlerResult
 
@@ -30,6 +32,10 @@ SUPPORTED_TXT_TYPES = frozenset(
 )
 
 
+# How long a deferred ACK decision (see ``should_ack_fn``) may take.
+ACK_GATE_TIMEOUT_S = 10.0
+
+
 class TextMessageHandler(BaseHandler):
     @staticmethod
     def payload_type() -> int:
@@ -44,6 +50,10 @@ class TextMessageHandler(BaseHandler):
         event_service=None,
         radio_config=None,
         should_ack_fn=None,
+        plaintext_veto_fn=None,
+        on_invalid_text_fn=None,
+        plaintext_gate_fn=None,
+        server_acks=False,
     ):
         self.local_identity = local_identity
         self.contacts = contacts
@@ -65,7 +75,40 @@ class TextMessageHandler(BaseHandler):
         # judge again on delivery. An exception is treated as "do not ACK" --
         # an ACK asserts acceptance, and asserting that on a broken hook is the
         # worse failure.
+        #
+        # It may instead return an awaitable resolving to bool, when the answer
+        # depends on work the owner does after delivery (a room server ACKs a
+        # post only once it is stored, as firmware's addPost precedes its ACK).
+        # The ACK then waits, after its usual delay, for that answer; one not
+        # given within ACK_GATE_TIMEOUT_S withholds the ACK.
         self._should_ack = should_ack_fn
+        # MeshCore 1.19 hooks for a *server* owner, run on an authenticated
+        # plaintext before anything is acknowledged, delivered or recorded, in
+        # firmware's order (simple_repeater / simple_room_server onPeerDataRecv):
+        #
+        #     plaintext_gate_fn(sender_pubkey, txt_type, plaintext) -> bool
+        #         Runs first; False drops the message silently, before the text
+        #         check, so a sender or type the server refuses anyway never
+        #         raises DIAG1 (repeater: admin + supported type; room: type).
+        #     plaintext_veto_fn(sender_pubkey, txt_type, plaintext) -> bool
+        #         True drops the message silently (firmware's ReplyEchoGuard: a
+        #         server refuses its own CLI reply sent back as a command).
+        #     on_invalid_text_fn(sender_pubkey, txt_type) -> None
+        #         Told when the text fails the UTF-8/padding check, so a server
+        #         can raise ERR_EVENT_DIAG1 in its GET_STATUS err_events.
+        #
+        # ``plaintext`` is the whole decrypted body: timestamp, flags byte, text
+        # and padding. An exception in the gate or veto drops the message, in
+        # the notifier is logged and ignored.
+        self._plaintext_gate = plaintext_gate_fn
+        # A server owner (simple_repeater / simple_room_server) answers text
+        # with its own ACK, not BaseChatMesh's: a 4-byte
+        # sha256(timestamp||flags||text||sender pubkey) for PLAIN only, routed
+        # by the sender's saved out_path (direct when known, else a flood
+        # reply) whichever way the message came, and never a PATH return.
+        self._server_acks = bool(server_acks)
+        self._plaintext_veto = plaintext_veto_fn
+        self._on_invalid_text = on_invalid_text_fn
         # Pending repeater-command responses keyed by the target contact's full
         # public key (32 bytes). A CLI_DATA reply is delivered to the waiter for
         # its authenticated sender only; every other message flows to normal
@@ -125,6 +168,12 @@ class TextMessageHandler(BaseHandler):
           sha256(decrypted[0 : 9 + strlen(text)] || OUR pubkey)[:4].
         """
         text_len = self._text_len(message_body)
+        if self._server_acks:
+            if txt_type != TXT_TYPE_PLAIN:
+                return None
+            return PacketBuilder.calc_text_ack_hash(
+                pubkey, timestamp_int, flags, message_body[:text_len], randomize=False
+            )[:4]
         if txt_type == TXT_TYPE_PLAIN:
             ext_attempt = message_body[text_len + 1] if (text_len + 1) < len(message_body) else 0
             return PacketBuilder.calc_text_ack_hash(
@@ -208,6 +257,16 @@ class TextMessageHandler(BaseHandler):
             # a path-less direct ACK would not be relayed past direct neighbours). The
             # dispatcher applies flood scope at send time.
             ack_packet = PacketBuilder.create_ack_from_bytes(ack_hash, route_type="flood")
+            if self._server_acks:
+                # sendFloodReply(ack, TXT_ACK_DELAY, packet->getPathHashSize()):
+                # a server floods its ACK at the request's hash width.
+                in_path_len = getattr(packet, "path_len", 0) or 0
+                in_hash_size = (
+                    PathUtils.get_path_hash_size(in_path_len)
+                    if PathUtils.is_valid_path_len(in_path_len)
+                    else 1
+                )
+                ack_packet.apply_path_hash_mode(in_hash_size - 1, mark_applied=True)
             # Firmware sendAckTo with OUT_PATH_UNKNOWN floods the ACK at TXT_ACK_DELAY.
             # Scope the discrete flood ACK to the request's region.
             apply_reply_scope(ack_packet, packet)
@@ -237,23 +296,61 @@ class TextMessageHandler(BaseHandler):
             (ack_packet, (base_delay_ms + MULTI_ACK_STAGGER_MS) / 1000.0),
         ]
 
-    def _ack_allowed(self, sender_pubkey: bytes, txt_type: int, sender_timestamp: int) -> bool:
+    def _ack_allowed(self, sender_pubkey: bytes, txt_type: int, sender_timestamp: int):
         """Ask the owner whether this message earns a delivery ACK.
 
         No policy means the BaseChatMesh rule this handler already implements,
         which is correct for a chat node. See ``should_ack_fn`` in ``__init__``.
+        Returns a bool, or a future when the owner defers its answer.
         """
         if self._should_ack is None:
             return True
         try:
-            return bool(self._should_ack(sender_pubkey, txt_type, sender_timestamp))
+            decision = self._should_ack(sender_pubkey, txt_type, sender_timestamp)
         except Exception as e:
             self.log(f"ACK policy raised, withholding ACK: {e}")
             return False
+        if inspect.isawaitable(decision):
+            # Shared by every ACK copy scheduled for this message, with one
+            # deadline. A coroutine becomes a task this handler owns and
+            # cancels at the deadline; a future stays the owner's.
+            owned = not asyncio.isfuture(decision)
+            gate = asyncio.ensure_future(decision)
+            loop = asyncio.get_running_loop()
+            gate_deadline = loop.time() + ACK_GATE_TIMEOUT_S
 
-    async def _send_delayed_ack(self, pkt, delay_s, timestamp_int) -> None:
-        """Send a single ACK packet after ``delay_s`` seconds (best-effort)."""
+            def _expire():
+                if owned and not gate.done():
+                    gate.cancel()
+
+            handle = loop.call_at(gate_deadline, _expire)
+            gate.add_done_callback(lambda _g: handle.cancel())
+            return gate, gate_deadline
+        return bool(decision)
+
+    async def _ack_gate_passes(self, gate) -> bool:
+        gate, deadline = gate
+        remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+        try:
+            return bool(await asyncio.wait_for(asyncio.shield(gate), remaining))
+        except asyncio.TimeoutError:
+            self.log("ACK decision not given in time, withholding ACK")
+        except asyncio.CancelledError:
+            if not gate.cancelled():
+                raise
+            self.log("ACK decision not given in time, withholding ACK")
+        except Exception as e:
+            self.log(f"ACK decision failed, withholding ACK: {e}")
+        return False
+
+    async def _send_delayed_ack(self, pkt, delay_s, timestamp_int, gate=None) -> None:
+        """Send a single ACK packet after ``delay_s`` seconds (best-effort).
+
+        With a ``gate`` (a deferred ACK decision), send only once it says yes.
+        """
         await asyncio.sleep(delay_s)
+        if gate is not None and not await self._ack_gate_passes(gate):
+            return
         try:
             await self.send_packet(pkt, wait_for_ack=False)
             self.log(
@@ -357,6 +454,39 @@ class TextMessageHandler(BaseHandler):
         sender_pubkey = self._contact_pubkey_bytes(matched_contact)
         timestamp_int = int.from_bytes(timestamp, "little")
 
+        if self._plaintext_gate is not None:
+            try:
+                admitted = bool(self._plaintext_gate(sender_pubkey, txt_type, bytes(decrypted)))
+            except Exception as hook_err:
+                self.log(f"Plaintext gate hook failed, dropping: {hook_err}")
+                admitted = False
+            if not admitted:
+                self.log(f"TXT_MSG txt_type={txt_type} refused by the owner; dropping")
+                return HandlerResult.consumed()
+
+        # MeshCore 1.19 (BaseChatMesh::onPeerDataRecv): the text, from offset 5
+        # or 9 for signed text, must be UTF-8 followed only by zero padding (and
+        # the extended-attempt byte). Anything else is dropped before the ACK,
+        # the sync_since update and delivery, so nothing refused is acknowledged.
+        if not is_valid_utf8_text_and_padding(bytes(message_body)):
+            self.log(f"Invalid text payload from {sender_pubkey[:2].hex()}; dropping")
+            if self._on_invalid_text is not None:
+                try:
+                    self._on_invalid_text(sender_pubkey, txt_type)
+                except Exception as hook_err:
+                    self.log(f"Invalid-text hook failed: {hook_err}")
+            return HandlerResult.consumed()
+
+        if self._plaintext_veto is not None:
+            try:
+                vetoed = bool(self._plaintext_veto(sender_pubkey, txt_type, bytes(decrypted)))
+            except Exception as hook_err:
+                self.log(f"Plaintext veto hook failed, dropping: {hook_err}")
+                vetoed = True
+            if vetoed:
+                self.log(f"TXT_MSG txt_type={txt_type} vetoed by the owner; dropping")
+                return HandlerResult.consumed()
+
         # Determine message routing type from packet header. Both plain flood
         # (ROUTE_TYPE_FLOOD) and transport-scoped flood (ROUTE_TYPE_TRANSPORT_FLOOD)
         # count as flood, matching MeshCore Packet::isRouteFlood.
@@ -396,9 +526,14 @@ class TextMessageHandler(BaseHandler):
             txt_type, decrypted, message_body, sender_pubkey, timestamp_int, flags
         )
 
-        if ack_hash is not None and not self._ack_allowed(sender_pubkey, txt_type, timestamp_int):
-            self.log(f"ACK for txt_type={txt_type} vetoed by the owner's policy")
-            ack_hash = None
+        ack_gate = None
+        if ack_hash is not None:
+            decision = self._ack_allowed(sender_pubkey, txt_type, timestamp_int)
+            if decision is False:
+                self.log(f"ACK for txt_type={txt_type} vetoed by the owner's policy")
+                ack_hash = None
+            elif decision is not True:
+                ack_gate = decision
 
         if ack_hash is not None:
             scheduled = self._build_ack_responses(
@@ -407,11 +542,12 @@ class TextMessageHandler(BaseHandler):
                 shared_secret=shared_secret,
                 pubkey=sender_pubkey,
                 ack_hash=ack_hash,
-                is_flood=is_flood,
+                # A server routes by the saved out_path, never a PATH return.
+                is_flood=is_flood and not self._server_acks,
             )
             # Schedule each ACK to be sent after its delay (non-blocking)
             for pkt, delay_s in scheduled:
-                asyncio.create_task(self._send_delayed_ack(pkt, delay_s, timestamp_int))
+                asyncio.create_task(self._send_delayed_ack(pkt, delay_s, timestamp_int, ack_gate))
         else:
             self.log(f"Skipping ACK for txt_type={txt_type} (non-delivery-acked type)")
 
@@ -423,7 +559,12 @@ class TextMessageHandler(BaseHandler):
         # is not message content and must not be delivered to the app.
         visible_len = self._text_len(message_body)
         decoded_msg = message_body[:visible_len].decode("utf-8", "replace")
-        self.log(f"Received TXT_MSG: {decoded_msg}")
+        if self._server_acks:
+            # A server's text is a post or an admin command that may carry a
+            # password; its owner logs what it may show.
+            self.log(f"Received TXT_MSG ({visible_len} bytes)")
+        else:
+            self.log(f"Received TXT_MSG: {decoded_msg}")
 
         # Publish the text, its type and the sender's timestamp before any branch
         # below can return, so every caller sees the same shape whether or not

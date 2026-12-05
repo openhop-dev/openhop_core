@@ -9,7 +9,12 @@ import struct
 from typing import Any, Callable, Dict, Optional
 
 from ...protocol import Packet
-from ...protocol.constants import PAYLOAD_TYPE_PATH, PAYLOAD_TYPE_RESPONSE, ROUTE_TYPE_DIRECT
+from ...protocol.constants import (
+    CONTACT_TYPE_ROOM_SERVER,
+    PAYLOAD_TYPE_PATH,
+    PAYLOAD_TYPE_RESPONSE,
+    ROUTE_TYPE_DIRECT,
+)
 from ...protocol.crypto import CIPHER_BLOCK_SIZE, CIPHER_MAC_SIZE
 from ...protocol.packet_builder import PacketBuilder
 from ...protocol.packet_utils import PathUtils
@@ -222,16 +227,24 @@ class ProtocolResponseHandler:
         self.return_path_teacher.set_injector(injector)
 
     async def wait_for_pending_reciprocals(self) -> None:
-        """Await queued reciprocal PATH transmissions (shutdown/tests)."""
+        """Await queued reciprocal PATH transmissions and return-path teaches
+        (shutdown/tests)."""
         while self._pending_reciprocals:
             pending = tuple(self._pending_reciprocals)
             await asyncio.gather(*pending, return_exceptions=True)
             self._pending_reciprocals.difference_update(pending)
+        teacher = getattr(self, "return_path_teacher", None)
+        if teacher is not None:
+            await teacher.wait_for_pending()
 
     def cancel_pending_reciprocals(self) -> None:
-        """Cancel reciprocal PATH transmissions that have not completed."""
+        """Cancel reciprocal PATH transmissions and return-path teaches that
+        have not completed."""
         for task in tuple(self._pending_reciprocals):
             task.cancel()
+        teacher = getattr(self, "return_path_teacher", None)
+        if teacher is not None:
+            teacher.cancel_pending()
 
     @staticmethod
     def payload_type() -> int:
@@ -656,7 +669,9 @@ class ProtocolResponseHandler:
                     shared_secret=shared_secret,
                 )
 
-            success, text, parsed = self._parse_protocol_response(response_data)
+            success, text, parsed = self._parse_protocol_response(
+                response_data, peer_type=getattr(_contact, "type", None)
+            )
             return success, text, parsed, decrypted, contact_pubkey, response_payload
 
         # Log once per packet: no contact or HMAC failed for every matching contact
@@ -672,7 +687,9 @@ class ProtocolResponseHandler:
             )
         return False, "Decryption failed: Invalid HMAC", {}, None, None, None
 
-    def _parse_protocol_response(self, data: bytes) -> tuple[bool, str, Dict[str, Any]]:
+    def _parse_protocol_response(
+        self, data: bytes, peer_type: Optional[int] = None
+    ) -> tuple[bool, str, Dict[str, Any]]:
         """Parse decrypted protocol response data.
 
         Parse order:
@@ -712,7 +729,9 @@ class ProtocolResponseHandler:
             #    responses may also lose trailing bytes to AES block alignment.
             #    Only reached if telemetry signature check above failed.
             if len(data) >= 56:
-                stats_result = self._parse_stats_response(data)
+                stats_result = self._parse_stats_response(
+                    data, room=peer_type == CONTACT_TYPE_ROOM_SERVER
+                )
                 if stats_result:
                     # Include raw_bytes in the parsed dict so callers can
                     # forward the binary RepeaterStats to companion apps.
@@ -752,7 +771,7 @@ class ProtocolResponseHandler:
         except Exception as e:
             return False, f"Parse error: {e}", {}
 
-    def _parse_stats_response(self, data: bytes) -> Optional[Dict[str, Any]]:
+    def _parse_stats_response(self, data: bytes, room: bool = False) -> Optional[Dict[str, Any]]:
         """Parse RepeaterStats struct response (protocol 0x01).
 
         RepeaterStats layout (from simple_repeater/MyMesh.h):
@@ -811,11 +830,19 @@ class ProtocolResponseHandler:
                 total_rx_air_time_secs,  # uint32  offset 48
                 n_recv_errors,  # uint32  offset 52
             ) = struct.unpack("<HHhhIIIIIIIIHhHHII", stats_data[:56])
+            room_counts = None
+            if room:
+                # A room server's ServerStats (simple_room_server/MyMesh.h) is 52
+                # bytes: the dup counters are followed by uint16 n_posted and
+                # n_post_push, with no RX air time or receive-error count.
+                room_counts = struct.unpack_from("<HH", stats_data, 48)
+                total_rx_air_time_secs = n_recv_errors = 0
 
             # Sanity-check key fields to avoid misidentifying non-stats data
             # (e.g. neighbor list binary data parsed as RepeaterStats produces
             # batt=22mV, rssi=-27844, which are obviously invalid).
-            if batt_milli_volts > 20000:  # > 20V is unreasonable
+            # A 24 V pack reads above 25 V, so the ceiling sits above that.
+            if batt_milli_volts > 60000:  # > 60 V is unreasonable
                 return None
             if last_rssi < -200 or last_rssi > 0:  # RSSI always negative, > -200 dBm
                 return None
@@ -840,6 +867,9 @@ class ProtocolResponseHandler:
                 "total_rx_air_time_secs": total_rx_air_time_secs,
                 "n_recv_errors": n_recv_errors,
             }
+            if room_counts is not None:
+                del raw_stats["total_rx_air_time_secs"], raw_stats["n_recv_errors"]
+                raw_stats["n_posted"], raw_stats["n_post_push"] = room_counts
 
             # Format as human-readable string
             formatted = self._format_stats(raw_stats)
@@ -847,7 +877,9 @@ class ProtocolResponseHandler:
             # Include raw bytes after the 4-byte tag so callers can forward
             # the binary RepeaterStats struct to companion apps verbatim.
             # Pad to 56 bytes if shorter (companion app expects full struct).
-            raw_bytes_after_tag = bytes(stats_data[:56])
+            # A room server's ServerStats is 52 bytes; the bytes after it are
+            # padding, not fields.
+            raw_bytes_after_tag = bytes(stats_data[: 52 if room else 56])
 
             return {
                 "raw": raw_stats,
@@ -969,6 +1001,10 @@ class ProtocolResponseHandler:
         # Duplicates (only if > 0)
         if stats["n_direct_dups"] > 0 or stats["n_flood_dups"] > 0:
             result.append(f"Dups: D:{stats['n_direct_dups']}/F:{stats['n_flood_dups']}")
+
+        # Room servers count posts and post pushes instead
+        if "n_posted" in stats:
+            result.append(f"Posts: {stats['n_posted']}/Push: {stats['n_post_push']}")
 
         return " | ".join(result)
 

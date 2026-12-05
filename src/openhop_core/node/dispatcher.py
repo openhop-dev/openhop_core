@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import enum
+import functools
 import inspect
 import logging
 import random
@@ -23,7 +24,7 @@ from ..protocol.packet_utils import PathUtils, calculate_lora_airtime_ms, flood_
 from ..protocol.region_map import RegionMap, capture_recv_region
 from ..protocol.transport_keys import scope_packet
 from ..protocol.utils import PAYLOAD_TYPES, ROUTE_TYPES
-from ..util.callbacks import AckReceivedCallback, invoke_maybe_awaitable
+from ..util.callbacks import AckReceivedCallback, accepts_keyword, invoke_maybe_awaitable
 
 # Import handler classes
 from .handlers import (
@@ -1563,7 +1564,7 @@ class Dispatcher:
     # All ACK processing logic is delegated to the AckHandler.
     # ------------------------------------------------------------------
 
-    async def _register_ack_received(self, crc: int) -> bool:
+    async def _register_ack_received(self, crc: int, packet: Optional[Packet] = None) -> bool:
         """Record that an ACK with the given CRC was received.
 
         Returns whether an application listener reported consuming the CRC
@@ -1582,7 +1583,7 @@ class Dispatcher:
                 evt.set()
 
         if self._ack_received_listener:
-            return bool(await self._invoke_ack_listener(crc))
+            return bool(await self._invoke_ack_listener(crc, packet))
         return False
 
     async def run_forever(self) -> None:
@@ -1666,7 +1667,9 @@ class Dispatcher:
     async def _invoke_callback(self, cb, pkt: Packet) -> None:
         await invoke_maybe_awaitable(cb, pkt)
 
-    async def _invoke_ack_listener(self, crc: int) -> Optional[bool]:
+    async def _invoke_ack_listener(
+        self, crc: int, packet: Optional[Packet] = None
+    ) -> Optional[bool]:
         """Invoke the ack-received listener (sync or async) and return its result.
 
         Per :data:`AckReceivedCallback`, the listener reports whether the CRC matched one of this
@@ -1675,6 +1678,8 @@ class Dispatcher:
         cb = self._ack_received_listener
         if cb is None:
             return None
+        if packet is not None and accepts_keyword(cb, "packet"):
+            return bool(await invoke_maybe_awaitable(functools.partial(cb, packet=packet), crc))
         return bool(await invoke_maybe_awaitable(cb, crc))
 
     async def _invoke_enhanced_raw_callback(

@@ -1013,6 +1013,140 @@ class TestTextMessageHandler:
         assert self.event_service.publish_sync.called
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("answer, sends", [(True, 1), (False, 0)])
+    async def test_deferred_ack_policy_sends_only_on_yes(self, answer, sends):
+        """A room server ACKs a post only once it is stored (addPost precedes
+        the ACK in simple_room_server), so the owner may answer later."""
+        loop = asyncio.get_running_loop()
+        decision = loop.create_future()
+        self.handler._should_ack = lambda *_a: decision
+        packet, _sender = self._typed_dm(TXT_TYPE_PLAIN, flood=False, text="hi")
+
+        await self.handler(packet)
+        await asyncio.sleep(0.6)
+        assert self.send_packet_fn.call_count == 0  # still waiting on the owner
+
+        decision.set_result(answer)
+        await self._wait_for_sends(1)
+        if not sends:
+            await asyncio.sleep(0.1)
+        assert self.send_packet_fn.call_count == sends
+
+    @pytest.mark.asyncio
+    async def test_deferred_ack_policy_never_answered_withholds(self, monkeypatch):
+        from openhop_core.node.handlers import text as text_module
+
+        monkeypatch.setattr(text_module, "ACK_GATE_TIMEOUT_S", 0.05)
+        self.handler._should_ack = lambda *_a: asyncio.get_running_loop().create_future()
+        packet, _sender = self._typed_dm(TXT_TYPE_PLAIN, flood=False, text="hi")
+
+        await self.handler(packet)
+        await asyncio.sleep(1.0)
+
+        assert self.send_packet_fn.call_count == 0
+
+    @pytest.mark.asyncio
+    async def test_deferred_ack_policy_coroutine_is_cancelled_at_its_deadline(self, monkeypatch):
+        """A policy coroutine the handler started must not outlive the ACK."""
+        from openhop_core.node.handlers import text as text_module
+
+        monkeypatch.setattr(text_module, "ACK_GATE_TIMEOUT_S", 0.05)
+        started, cancelled = asyncio.Event(), []
+
+        async def _policy_wait():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
+
+        self.handler._should_ack = lambda *_a: _policy_wait()
+        packet, _sender = self._typed_dm(TXT_TYPE_PLAIN, flood=False, text="hi")
+
+        await self.handler(packet)
+        await asyncio.sleep(1.0)
+
+        assert started.is_set() and cancelled == [True]
+        assert self.send_packet_fn.call_count == 0
+
+    def _server_ack_dm(self, *, flood: bool, out_path=None, text="post"):
+        self.handler._server_acks = True
+        packet, sender = self._typed_dm(TXT_TYPE_PLAIN, flood=flood, text=text)
+        contact = self.contacts.contacts[0]
+        if out_path is not None:
+            contact.out_path = bytes(out_path)
+            contact.out_path_len = len(out_path)
+        temp = PacketBuilder._pack_timestamp_data(0x5EEDBEEF, 0, text.encode())
+        expected = CryptoUtils.sha256(temp + sender.get_public_key())[:4]
+        return packet, expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("flood", [True, False])
+    async def test_server_ack_floods_four_bytes_without_a_saved_path(self, flood):
+        """simple_repeater / simple_room_server: createAck(ack_hash) sent by
+        sendFloodReply when out_path is unknown, never a PATH return."""
+        packet, expected = self._server_ack_dm(flood=flood)
+
+        await self.handler(packet)
+        await self._wait_for_sends(1)
+
+        assert self.send_packet_fn.call_count == 1
+        ack = self.send_packet_fn.call_args_list[0].args[0]
+        assert ack.get_payload_type() == PAYLOAD_TYPE_ACK
+        assert ack.is_route_flood()
+        assert bytes(ack.payload) == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("flood", [True, False])
+    async def test_server_ack_goes_direct_along_the_saved_path(self, flood):
+        """A known out_path is used even when the message itself was flooded."""
+        packet, expected = self._server_ack_dm(flood=flood, out_path=b"\xaa\xbb")
+
+        await self.handler(packet)
+        await self._wait_for_sends(1)
+
+        assert self.send_packet_fn.call_count == 1
+        ack = self.send_packet_fn.call_args_list[0].args[0]
+        assert ack.get_payload_type() == PAYLOAD_TYPE_ACK
+        assert ack.is_route_direct()
+        assert bytes(ack.path) == b"\xaa\xbb"
+        assert bytes(ack.payload) == expected
+
+    @pytest.mark.asyncio
+    async def test_server_flood_ack_keeps_the_request_hash_width(self):
+        packet, _expected = self._server_ack_dm(flood=True)
+        packet.path = bytearray(b"\x01\x02\x03")
+        packet.path_len = PathUtils.encode_path_len(3, 1)
+
+        await self.handler(packet)
+        await self._wait_for_sends(1)
+
+        ack = self.send_packet_fn.call_args_list[0].args[0]
+        assert PathUtils.get_path_hash_size(ack.path_len) == 3
+
+    @pytest.mark.asyncio
+    async def test_server_mode_does_not_log_the_text(self):
+        """A legacy `set ro.password ...` command must not reach the log."""
+        self.handler.log = MagicMock()
+        packet, _expected = self._server_ack_dm(flood=False, text="set password hunter2")
+
+        await self.handler(packet)
+
+        logged = " ".join(str(c.args[0]) for c in self.handler.log.call_args_list)
+        assert "hunter2" not in logged
+
+    @pytest.mark.asyncio
+    async def test_server_ack_is_plain_only(self):
+        self.handler._server_acks = True
+        packet, _sender = self._typed_dm(TXT_TYPE_SIGNED_PLAIN, flood=False, text="hi")
+
+        await self.handler(packet)
+        await self._wait_for_sends(1)
+
+        assert self.send_packet_fn.call_count == 0
+
+    @pytest.mark.asyncio
     async def test_ack_policy_that_raises_withholds_the_ack(self):
         """A broken policy must not be read as consent.
 
@@ -1966,7 +2100,7 @@ class TestProtocolRequestHandler:
         assert result.authenticated is False
 
     def _req_handler_with_client(self, request_handlers=None):
-        """Build a handler wired to one ACL-style client that shares last_timestamp."""
+        """Build a handler wired to one ACL-style client with both watermarks."""
         from openhop_core.node.handlers.protocol_request import REQ_TYPE_GET_STATUS
         from openhop_core.protocol.identity import Identity
 
@@ -1983,6 +2117,7 @@ class TestProtocolRequestHandler:
         client.public_key = peer.get_public_key()
         client.shared_secret = secret
         client.last_timestamp = 0
+        client.last_req_timestamp = 0
         client.last_activity = 0
         client.out_path = b""
         client.out_path_len = -1
@@ -2021,23 +2156,23 @@ class TestProtocolRequestHandler:
         r1 = await handler(build_req(1000))
         assert r1.authenticated is True
         assert r1.response is not None
-        assert client.last_timestamp == 1000
+        assert client.last_req_timestamp == 1000
 
         # Exact replay: rejected, no response, watermark unchanged.
         r2 = await handler(build_req(1000))
         assert r2.authenticated is True
         assert r2.response is None
-        assert client.last_timestamp == 1000
+        assert client.last_req_timestamp == 1000
 
         # Older timestamp: rejected.
         r3 = await handler(build_req(999))
         assert r3.response is None
-        assert client.last_timestamp == 1000
+        assert client.last_req_timestamp == 1000
 
         # Strictly newer: accepted, watermark advances.
         r4 = await handler(build_req(1001))
         assert r4.response is not None
-        assert client.last_timestamp == 1001
+        assert client.last_req_timestamp == 1001
 
     @pytest.mark.asyncio
     async def test_req_invalid_command_does_not_advance_watermark(self):
@@ -2047,11 +2182,11 @@ class TestProtocolRequestHandler:
 
         r = await handler(build_req(1000, req_type=0x99))  # no handler for 0x99
         assert r.response is None
-        assert client.last_timestamp == 0
+        assert client.last_req_timestamp == 0
 
         r = await handler(build_req(500))  # default req_type has a handler
         assert r.response is not None
-        assert client.last_timestamp == 500
+        assert client.last_req_timestamp == 500
 
     @pytest.mark.asyncio
     async def test_direct_req_flood_fallback_accumulates_at_request_hash_width(self):
@@ -2101,12 +2236,175 @@ class TestProtocolRequestHandler:
         already-validated) timestamp must not regress it."""
         handler, client, _ = self._req_handler_with_client()
 
-        client.last_timestamp = 2000
+        client.last_req_timestamp = 2000
         handler._advance_client_watermark(client, 1500)
-        assert client.last_timestamp == 2000
+        assert client.last_req_timestamp == 2000
 
         handler._advance_client_watermark(client, 2500)
-        assert client.last_timestamp == 2500
+        assert client.last_req_timestamp == 2500
+
+    @pytest.mark.asyncio
+    async def test_req_watermark_is_separate_from_login_watermark(self):
+        """MeshCore 1.19 ClientInfo::last_req_timestamp: a REQ neither reads nor
+        moves the login/text ``last_timestamp``."""
+        handler, client, build_req = self._req_handler_with_client()
+        client.last_timestamp = 5000  # e.g. set by a login
+
+        r = await handler(build_req(1000))
+        assert r.response is not None
+        assert client.last_timestamp == 5000
+        assert client.last_req_timestamp == 1000
+
+    @pytest.mark.asyncio
+    async def test_room_mode_accepts_equal_and_advances_before_dispatch(self):
+        """simple_room_server: ``ts < last_req`` is a replay; otherwise the
+        watermark and activity move before handling, even with no reply."""
+        handler, client, build_req = self._req_handler_with_client()
+        handler.replay_mode = "room"
+        accepted = []
+        handler.on_request_accepted = lambda c, ts: accepted.append(ts)
+
+        r = await handler(build_req(1000, req_type=0x99))  # no handler, no reply
+        assert r.response is None
+        assert client.last_req_timestamp == 1000
+        assert accepted == [1000]
+
+        r = await handler(build_req(1000))  # equal timestamp is accepted
+        assert r.response is not None
+        assert accepted == [1000, 1000]
+
+        r = await handler(build_req(999))  # older is a replay
+        assert r.response is None
+        assert accepted == [1000, 1000]
+        assert client.last_req_timestamp == 1000
+
+    @pytest.mark.asyncio
+    async def test_slotted_client_without_req_watermark_keeps_replay_protection(self):
+        from openhop_core.node.handlers.protocol_request import REQ_TYPE_GET_STATUS
+
+        handler, client, build_req = self._req_handler_with_client(
+            request_handlers={REQ_TYPE_GET_STATUS: lambda c, ts, d: b"\x01"}
+        )
+
+        class Slotted:
+            __slots__ = (
+                "id",
+                "public_key",
+                "shared_secret",
+                "last_timestamp",
+                "last_activity",
+                "out_path",
+                "out_path_len",
+            )
+
+        slotted = Slotted()
+        for name in Slotted.__slots__:
+            setattr(slotted, name, getattr(client, name))
+        handler.get_clients_fn = lambda _h: [slotted]
+
+        assert (await handler(build_req(1000))).response is not None
+        assert slotted.last_activity > 0
+        assert (await handler(build_req(1000))).response is None  # same timestamp: replay
+
+        # The watermark lives on the client object (the shared pre-1.19 one):
+        # a new entry for the same peer starts from its own value.
+        assert slotted.last_timestamp == 1000
+        fresh = Slotted()
+        for name in Slotted.__slots__:
+            setattr(fresh, name, getattr(slotted, name))
+        fresh.last_timestamp = 0
+        handler.get_clients_fn = lambda _h: [fresh]
+        assert (await handler(build_req(5))).response is not None
+
+    @pytest.mark.asyncio
+    async def test_client_without_req_field_starts_at_zero_not_login_watermark(self):
+        handler, client, build_req = self._req_handler_with_client()
+        del client.last_req_timestamp
+        client.last_timestamp = 5000  # set by a login
+
+        assert (await handler(build_req(1000))).response is not None
+        assert client.last_req_timestamp == 1000
+        assert client.last_timestamp == 5000
+
+    @pytest.mark.asyncio
+    async def test_client_that_cannot_hold_a_watermark_is_refused(self):
+        handler, client, build_req = self._req_handler_with_client()
+
+        class ReadOnly:
+            __slots__ = (
+                "id",
+                "public_key",
+                "shared_secret",
+                "last_activity",
+                "out_path",
+                "out_path_len",
+            )
+
+            last_timestamp = property(lambda self: 0)
+
+        frozen = ReadOnly()
+        for name in ReadOnly.__slots__:
+            setattr(frozen, name, getattr(client, name))
+        handler.get_clients_fn = lambda _h: [frozen]
+        assert (await handler(build_req(1000))).response is None
+
+    @pytest.mark.asyncio
+    async def test_read_only_req_field_falls_back_to_the_shared_watermark(self):
+        handler, client, build_req = self._req_handler_with_client()
+
+        class Legacy:
+            last_req_timestamp = property(lambda self: 0)
+
+        legacy = Legacy()
+        for name in ("id", "public_key", "shared_secret", "out_path", "out_path_len"):
+            setattr(legacy, name, getattr(client, name))
+        legacy.last_timestamp = 0
+        legacy.last_activity = 0
+        handler.get_clients_fn = lambda _h: [legacy]
+
+        assert (await handler(build_req(1000))).response is not None
+        assert legacy.last_timestamp == 1000
+        assert (await handler(build_req(1000))).response is None  # replay
+
+    def test_unknown_replay_mode_is_refused(self):
+        with pytest.raises(ValueError):
+            ProtocolRequestHandler(self.local_identity, self.contacts, replay_mode="sensor")
+
+    @pytest.mark.asyncio
+    async def test_handler_declaring_packet_receives_it(self):
+        from openhop_core.node.handlers.protocol_request import REQ_TYPE_GET_STATUS
+
+        seen = []
+
+        def with_packet(client, ts, data, packet=None):
+            seen.append(packet)
+            return b"\x01"
+
+        handler, _client, build_req = self._req_handler_with_client(
+            request_handlers={REQ_TYPE_GET_STATUS: with_packet}
+        )
+        pkt = build_req(1000)
+        r = await handler(pkt)
+        assert r.response is not None
+        assert seen == [pkt]
+
+    @pytest.mark.asyncio
+    async def test_registered_handler_none_is_final_even_for_keep_alive(self):
+        """A registered handler that answers None suppresses the default reply."""
+        from openhop_core.node.handlers.protocol_request import REQ_TYPE_KEEP_ALIVE
+
+        handler = ProtocolRequestHandler(
+            self.local_identity,
+            self.contacts,
+            request_handlers={REQ_TYPE_KEEP_ALIVE: lambda c, ts, d: None},
+            log_fn=self.log_fn,
+        )
+        assert await handler._handle_request(object(), 7, REQ_TYPE_KEEP_ALIVE, b"") is None
+
+        default = ProtocolRequestHandler(self.local_identity, self.contacts, log_fn=self.log_fn)
+        assert await default._handle_request(object(), 7, REQ_TYPE_KEEP_ALIVE, b"") == (
+            b"\x07\x00\x00\x00"
+        )
 
     def test_flood_req_returns_path_packet(self):
         """REQ via flood → path-return PATH packet (firmware createPathReturn + sendFlood)."""
@@ -3039,3 +3337,24 @@ class TestSignedPlainMessages:
         # Firmware: sha256(decrypted[0 : 9 + strlen(text)] || our pubkey)[:4]
         expected = CryptoUtils.sha256(plaintext + self.local_identity.get_public_key())[:4]
         assert bytes(ack_packet.payload) == expected
+
+
+@pytest.mark.asyncio
+async def test_legacy_request_handler_naming_its_data_packet_still_works():
+    from openhop_core.node.handlers.protocol_request import (
+        REQ_TYPE_GET_STATUS,
+        ProtocolRequestHandler,
+    )
+
+    seen = []
+
+    def legacy(client, ts, packet):
+        seen.append(packet)
+        return b"\x01"
+
+    handler = ProtocolRequestHandler(
+        LocalIdentity(), MockContactBook(), request_handlers={REQ_TYPE_GET_STATUS: legacy}
+    )
+    out = await handler._handle_request(object(), 5, REQ_TYPE_GET_STATUS, b"data", packet=Packet())
+    assert seen == [b"data"]
+    assert out == b"\x05\x00\x00\x00\x01"

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import pytest
 
 from openhop_core.node.dispatcher import Dispatcher
 from openhop_core.protocol import LocalIdentity, Packet, PacketBuilder
@@ -45,11 +44,8 @@ def _make_scoped_packet(region_name: str) -> Packet:
 
 
 class TestRegionMapMatching:
-    @pytest.mark.parametrize("deny_wildcard", [False, True])
-    def test_zero_transport_code_matches_wildcard(self, deny_wildcard):
+    def test_zero_transport_code_matches_wildcard(self):
         rmap = RegionMap([RegionEntry(id=1, name="#default")])
-        if deny_wildcard:
-            rmap.wildcard.flags |= REGION_DENY_FLOOD
         pkt = _make_scoped_packet("#default")
         pkt.transport_codes = [0, 0x1234]
 
@@ -62,6 +58,28 @@ class TestRegionMapMatching:
         _resolve_at_tx(reply, default_key=get_auto_key_for("#default"))
         assert reply.get_route_type() == ROUTE_TYPE_FLOOD
         assert reply.transport_codes == [0, 0]
+
+    def test_zero_transport_code_honours_wildcard_deny(self):
+        """MeshCore 1.19 ``findMatch``: a zero code returns the wildcard only
+        when the wildcard passes ``mask``. Denied, the scope is unknowable and
+        the reply defers to the ordinary precedence (here the default key)."""
+        default_key = get_auto_key_for("#default")
+        rmap = RegionMap([RegionEntry(id=1, name="#default")])
+        rmap.wildcard.flags |= REGION_DENY_FLOOD
+        pkt = _make_scoped_packet("#default")
+        pkt.transport_codes = [0, 0x1234]
+
+        assert rmap.find_match(pkt, mask=REGION_DENY_FLOOD) is None
+        assert rmap.find_match(pkt) is rmap.wildcard
+        capture_recv_region(rmap, pkt)
+        assert pkt._recv_region_unscoped is False
+        assert pkt._recv_region_key is None
+
+        reply = _flood_reply()
+        apply_reply_scope(reply, pkt)
+        _resolve_at_tx(reply, default_key=default_key)
+        assert reply.get_route_type() == ROUTE_TYPE_TRANSPORT_FLOOD
+        assert reply.transport_codes[0] == calc_transport_code(default_key, reply)
 
     def test_match_explicit_hashtag_name(self):
         region = RegionEntry(id=1, name="#nl-li")
@@ -370,3 +388,32 @@ class TestCaptureRecvRegion:
 
         _resolve_at_tx(reply, default_key=default_key)
         assert reply.get_route_type() == ROUTE_TYPE_FLOOD
+
+
+class TestRecvRegionEntry:
+    """capture_recv_region also keeps firmware's ``recv_pkt_region`` itself."""
+
+    def test_scoped_flood_records_the_matched_region(self):
+        region = RegionEntry(id=7, name="#nl-li")
+        pkt = _make_scoped_packet("#nl-li")
+        capture_recv_region(RegionMap([region]), pkt)
+        assert pkt._recv_region_entry is region
+
+    def test_plain_flood_records_the_wildcard_unless_denied(self):
+        rmap = RegionMap()
+        pkt = Packet()
+        pkt.header = ROUTE_TYPE_FLOOD
+        capture_recv_region(rmap, pkt)
+        assert pkt._recv_region_entry is rmap.wildcard
+
+        denying = RegionMap()
+        denying.wildcard.flags |= REGION_DENY_FLOOD
+        pkt = Packet()
+        pkt.header = ROUTE_TYPE_FLOOD
+        capture_recv_region(denying, pkt)
+        assert pkt._recv_region_entry is None
+
+    def test_unresolved_code_records_nothing(self):
+        pkt = _make_scoped_packet("#elsewhere")
+        capture_recv_region(RegionMap([RegionEntry(id=1, name="#here")]), pkt)
+        assert pkt._recv_region_entry is None

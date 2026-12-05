@@ -68,11 +68,11 @@ class _BridgeAckHandler:
         if not packet.payload or len(packet.payload) < 4:
             return
         crc = int.from_bytes(packet.payload[:4], "little")
-        await self._apply_ack(crc)
+        await self._apply_ack(crc, packet)
 
-    async def _apply_ack(self, crc: int) -> None:
+    async def _apply_ack(self, crc: int, packet: Optional[Packet] = None) -> None:
         """If CRC is pending, clear it and fire send_confirmed."""
-        await self._bridge._try_confirm_send(crc)
+        await self._bridge._try_confirm_send(crc, packet=packet)
 
     async def process_path_ack_variants(self, packet: Packet) -> Optional[int]:
         """Decrypt PATH payload and return ACK CRC if present.

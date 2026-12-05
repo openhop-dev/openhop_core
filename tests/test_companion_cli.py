@@ -208,12 +208,52 @@ class TestCompanionCLIPin:
 class TestCompanionCLITimezone:
     def test_get_and_set_tz_offset(self):
         bridge = _make_bridge()
-        assert bridge.cli.handle("get tz.offset") == "> 0"
+        assert bridge.cli.handle("get tz.offset") == "> 0.0"
         with patch.object(bridge, "_save_prefs") as save:
             assert bridge.cli.handle("set tz.offset -5") == "OK"
         assert bridge.prefs.tz_offset == -5
-        assert bridge.cli.handle("get tz.offset") == "> -5"
+        assert bridge.cli.handle("get tz.offset") == "> -5.0"
         save.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "value, stored, shown",
+        [
+            ("5.5", 5.5, "> 5.5"),
+            ("5.75", 5.75, "> 5.75"),
+            ("-3.25", -3.25, "> -3.25"),
+            ("9.5", 9.5, "> 9.5"),
+            ("1.9", 1.9, "> 1.9"),  # any finite value in range is kept
+            ("14", 14.0, "> 14.0"),
+        ],
+    )
+    def test_tz_offset_is_a_float_since_1_19(self, value, stored, shown):
+        """MeshCore 1.19 stores a float and prints two decimals only for an
+        odd number of quarter hours (MyMesh.cpp get/set tz.offset)."""
+        bridge = _make_bridge()
+        with patch.object(bridge, "_save_prefs"):
+            assert bridge.cli.handle(f"set tz.offset {value}") == "OK"
+        assert bridge.prefs.tz_offset == pytest.approx(stored)
+        assert bridge.cli.handle("get tz.offset") == shown
+
+    @pytest.mark.parametrize(
+        "command, reply",
+        [
+            ("get adc.multiplier", "Error: unsupported"),
+            ("set adc.multiplier 1.5", "Error: unsupported"),
+            ("set adc.multiplier 0", "Error: unsupported"),
+            ("set adc.multiplier nan", "Error: unsupported"),
+            ("set adc.multiplier 10.5", "Error, must be from 0 to 10"),
+            ("set adc.multiplier -1", "Error, must be from 0 to 10"),
+        ],
+    )
+    def test_adc_multiplier_answers_like_a_board_without_one(self, command, reply):
+        assert _make_bridge().cli.handle(command) == reply
+
+    @pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
+    def test_tz_offset_refuses_non_finite(self, value):
+        bridge = _make_bridge()
+        assert bridge.cli.handle(f"set tz.offset {value}") == "Error, must be from -12 to +14"
+        assert bridge.prefs.tz_offset == 0
 
     @pytest.mark.parametrize("tz", ["15", "-13", "24"])
     def test_set_tz_offset_outside_minus_12_to_14_is_refused(self, tz):
@@ -1452,13 +1492,13 @@ class TestCompanionCLIAtOfThroughCommands:
         assert bridge.cli.handle("get rxdelay") == "> 16.0"
 
     def test_hex_float_timezone_is_accepted(self):
-        """``int8_t tz = atof(...)`` (MyMesh.cpp:2186) with atof("0x5") = 5.0."""
+        """``float tz = atof(...)`` (MyMesh.cpp) with atof("0x5") = 5.0."""
         bridge = _make_bridge()
 
         assert bridge.cli.handle("set tz.offset 0x5") == "OK"
 
         assert bridge.prefs.tz_offset == 5
-        assert bridge.cli.handle("get tz.offset") == "> 5"
+        assert bridge.cli.handle("get tz.offset") == "> 5.0"
 
     @pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
     def test_rx_delay_refuses_everything_outside_zero_to_twenty(self, value):
@@ -1755,24 +1795,10 @@ class TestCompanionCLIAtofTuningParsing:
 
         assert bridge.prefs.rx_delay_base == 0.0
 
-    @pytest.mark.parametrize("value", ["1.9", "-0.5", "0", "14", "-12"])
-    def test_timezone_truncates_towards_zero_before_the_range_gate(self, value):
-        """``int8_t tz = atof(...)`` truncates first, so 1.9 stores 1 and -0.5
-        stores 0 (MyMesh.cpp:2186-2188)."""
-        bridge = _make_bridge()
-
-        assert bridge.cli.handle(f"set tz.offset {value}") == "OK"
-
-        assert bridge.prefs.tz_offset == int(float(value))
-
     @pytest.mark.parametrize("value", ["270", "244", "-244"])
-    def test_timezone_wrap_window_is_refused_where_firmware_would_accept(self, value):
-        """DOCUMENTED DIVERGENCE (the choice is spelled out at cli.py:338-339).
-        Firmware's ``int8_t tz = atof(...)`` wraps first: ``(int8_t)270`` is 14,
-        ``244`` is -12 and ``-244`` is 12, all inside the window, so firmware
-        answers "OK" for values far outside it. openhop refuses anything whose
-        truncated value is out of -12..+14.
-        """
+    def test_timezone_outside_the_window_is_refused(self, value):
+        """MeshCore 1.18 wrapped through ``int8_t`` first, so ``270`` read as 14.
+        Since 1.19 the offset is a float and is range-checked as given, as here."""
         bridge = _make_bridge()
 
         assert bridge.cli.handle(f"set tz.offset {value}") == "Error, must be from -12 to +14"

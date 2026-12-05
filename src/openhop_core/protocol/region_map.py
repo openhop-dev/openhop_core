@@ -130,7 +130,9 @@ class RegionMap:
 
         code = packet.transport_codes[0]
         if not code:
-            return self.wildcard
+            # MeshCore 1.19: a zero code is the wildcard, subject to the same
+            # deny mask as any other region.
+            return None if self.wildcard.flags & mask else self.wildcard
 
         for region in self._regions:
             # Skip regions that explicitly deny this traffic type.
@@ -176,8 +178,9 @@ def capture_recv_region(region_map: Optional[RegionMap], pkt: Packet) -> None:
 
     - ``TRANSPORT_FLOOD``: match against ``REGION_DENY_FLOOD``-honouring regions
       and record that region's (single) key. A zero transport code resolves to
-      the wildcard, even when its deny flag is set, matching MeshCore 1.18's
-      ``findMatch`` early return. That request is mirrored as un-scoped.
+      the wildcard unless the wildcard denies flood (MeshCore 1.19
+      ``findMatch``). A wildcard match is mirrored as un-scoped; a denied one
+      leaves the scope unknowable, like an unresolved code.
     - ``FLOOD``: firmware sets ``recv_pkt_region = &getWildcard()`` unless the
       wildcard denies flood. Recorded as ``_recv_region_unscoped`` -- the
       requester chose un-scoped, and :func:`apply_reply_scope` mirrors it.
@@ -212,9 +215,14 @@ def capture_recv_region(region_map: Optional[RegionMap], pkt: Packet) -> None:
         return
     pkt._recv_region_captured = True
     pkt._recv_region_unscoped = False
+    # Firmware ``recv_pkt_region`` itself: the matched RegionEntry, the
+    # wildcard, or None. A server answering SUBSCRIBE reads it to choose the
+    # push scope (the request's region unless that is the wildcard).
+    pkt._recv_region_entry = None
     route_type = pkt.get_route_type()
     if route_type == ROUTE_TYPE_TRANSPORT_FLOOD:
         entry = region_map.find_match(pkt, mask=REGION_DENY_FLOOD)
+        pkt._recv_region_entry = entry
         if entry is not None and entry.is_wildcard():
             pkt._recv_region_key = None
             pkt._recv_region_unscoped = True
@@ -223,6 +231,8 @@ def capture_recv_region(region_map: Optional[RegionMap], pkt: Packet) -> None:
     elif route_type == ROUTE_TYPE_FLOOD:
         pkt._recv_region_key = None
         pkt._recv_region_unscoped = not (region_map.wildcard.flags & REGION_DENY_FLOOD)
+        if pkt._recv_region_unscoped:
+            pkt._recv_region_entry = region_map.wildcard
     else:
         pkt._recv_region_key = None
 

@@ -191,7 +191,7 @@ class NodePrefs:
     # `set pin`. 0 = none. The TCP transport has no PIN; this is stored parity.
     ble_pin: int = 0
     # Hours from UTC for the node's local time display (CLI `tz.offset`, -12..14).
-    tz_offset: int = 0
+    tz_offset: float = 0.0  # hours from UTC; fractional since MeshCore 1.19
     # Listen-before-talk (CLI `cad`, firmware `cad_enabled`), for a companion
     # that owns its radio. None = never set: the radio keeps its configured mode.
     cad_enabled: Optional[bool] = None
