@@ -48,6 +48,7 @@ class TextMessageHandler(BaseHandler):
         plaintext_veto_fn=None,
         on_invalid_text_fn=None,
         plaintext_gate_fn=None,
+        server_acks=False,
     ):
         self.local_identity = local_identity
         self.contacts = contacts
@@ -89,6 +90,12 @@ class TextMessageHandler(BaseHandler):
         # and padding. An exception in the gate or veto drops the message, in
         # the notifier is logged and ignored.
         self._plaintext_gate = plaintext_gate_fn
+        # A server owner (simple_repeater / simple_room_server) answers text
+        # with its own ACK, not BaseChatMesh's: a 4-byte
+        # sha256(timestamp||flags||text||sender pubkey) for PLAIN only, routed
+        # by the sender's saved out_path (direct when known, else a flood
+        # reply) whichever way the message came, and never a PATH return.
+        self._server_acks = bool(server_acks)
         self._plaintext_veto = plaintext_veto_fn
         self._on_invalid_text = on_invalid_text_fn
         # Pending repeater-command responses keyed by the target contact's full
@@ -150,6 +157,12 @@ class TextMessageHandler(BaseHandler):
           sha256(decrypted[0 : 9 + strlen(text)] || OUR pubkey)[:4].
         """
         text_len = self._text_len(message_body)
+        if self._server_acks:
+            if txt_type != TXT_TYPE_PLAIN:
+                return None
+            return PacketBuilder.calc_text_ack_hash(
+                pubkey, timestamp_int, flags, message_body[:text_len], randomize=False
+            )[:4]
         if txt_type == TXT_TYPE_PLAIN:
             ext_attempt = message_body[text_len + 1] if (text_len + 1) < len(message_body) else 0
             return PacketBuilder.calc_text_ack_hash(
@@ -465,7 +478,8 @@ class TextMessageHandler(BaseHandler):
                 shared_secret=shared_secret,
                 pubkey=sender_pubkey,
                 ack_hash=ack_hash,
-                is_flood=is_flood,
+                # A server routes by the saved out_path, never a PATH return.
+                is_flood=is_flood and not self._server_acks,
             )
             # Schedule each ACK to be sent after its delay (non-blocking)
             for pkt, delay_s in scheduled:

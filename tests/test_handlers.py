@@ -1012,6 +1012,59 @@ class TestTextMessageHandler:
         assert seen == [(sender.get_public_key(), TXT_TYPE_PLAIN, 0x5EEDBEEF)]
         assert self.event_service.publish_sync.called
 
+    def _server_ack_dm(self, *, flood: bool, out_path=None, text="post"):
+        self.handler._server_acks = True
+        packet, sender = self._typed_dm(TXT_TYPE_PLAIN, flood=flood, text=text)
+        contact = self.contacts.contacts[0]
+        if out_path is not None:
+            contact.out_path = bytes(out_path)
+            contact.out_path_len = len(out_path)
+        temp = PacketBuilder._pack_timestamp_data(0x5EEDBEEF, 0, text.encode())
+        expected = CryptoUtils.sha256(temp + sender.get_public_key())[:4]
+        return packet, expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("flood", [True, False])
+    async def test_server_ack_floods_four_bytes_without_a_saved_path(self, flood):
+        """simple_repeater / simple_room_server: createAck(ack_hash) sent by
+        sendFloodReply when out_path is unknown, never a PATH return."""
+        packet, expected = self._server_ack_dm(flood=flood)
+
+        await self.handler(packet)
+        await self._wait_for_sends(1)
+
+        assert self.send_packet_fn.call_count == 1
+        ack = self.send_packet_fn.call_args_list[0].args[0]
+        assert ack.get_payload_type() == PAYLOAD_TYPE_ACK
+        assert ack.is_route_flood()
+        assert bytes(ack.payload) == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("flood", [True, False])
+    async def test_server_ack_goes_direct_along_the_saved_path(self, flood):
+        """A known out_path is used even when the message itself was flooded."""
+        packet, expected = self._server_ack_dm(flood=flood, out_path=b"\xaa\xbb")
+
+        await self.handler(packet)
+        await self._wait_for_sends(1)
+
+        assert self.send_packet_fn.call_count == 1
+        ack = self.send_packet_fn.call_args_list[0].args[0]
+        assert ack.get_payload_type() == PAYLOAD_TYPE_ACK
+        assert ack.is_route_direct()
+        assert bytes(ack.path) == b"\xaa\xbb"
+        assert bytes(ack.payload) == expected
+
+    @pytest.mark.asyncio
+    async def test_server_ack_is_plain_only(self):
+        self.handler._server_acks = True
+        packet, _sender = self._typed_dm(TXT_TYPE_SIGNED_PLAIN, flood=False, text="hi")
+
+        await self.handler(packet)
+        await self._wait_for_sends(1)
+
+        assert self.send_packet_fn.call_count == 0
+
     @pytest.mark.asyncio
     async def test_ack_policy_that_raises_withholds_the_ack(self):
         """A broken policy must not be read as consent.
