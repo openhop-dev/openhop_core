@@ -53,6 +53,7 @@ test = [
     "pytest>=7.0.0",
     "pytest-cov>=4.0.0",
     "pytest-asyncio>=0.21.0",
+    "pre-commit>=3.2.0",
     "pyserial>=3.5",
 ]
 # The full local toolchain. Note this pulls in black, which requires Python

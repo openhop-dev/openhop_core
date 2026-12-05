@@ -13,12 +13,25 @@ HOOK = ROOT / "scripts/precommit-dev-version.py"
 VERSION_FILES = ("pyproject.toml", "src/openhop_core/__init__.py", "tests/test_basic.py")
 
 
+def fixture_git_env():
+    # Hooks can inherit an absolute temporary index (commit -a / path commits).
+    # Changing cwd is not enough: foreign repositories must clear Git's local env.
+    local_names = subprocess.check_output(
+        ["git", "rev-parse", "--local-env-vars"], text=True
+    ).splitlines()
+    env = {name: value for name, value in os.environ.items() if name not in local_names}
+    env.update(
+        GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.com",
+        GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.com",
+    )
+    return env
+
+
 def git(repo, *args):
     return subprocess.run(
         ["git", "-c", "core.hooksPath=/dev/null", *args],
         cwd=repo, check=True, capture_output=True, text=True,
-        env={**os.environ, "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.com",
-             "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.com"},
+        env=fixture_git_env(),
     )
 
 
@@ -42,7 +55,9 @@ def repo(tmp_path):
 
 
 def run_hook(repo):
-    return subprocess.run([sys.executable, str(HOOK)], cwd=repo, capture_output=True, text=True)
+    return subprocess.run(
+        [sys.executable, str(HOOK)], cwd=repo, capture_output=True, text=True, env=fixture_git_env()
+    )
 
 
 def test_bumps_all_three_and_waits_for_review_without_staging(repo):
