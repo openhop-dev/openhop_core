@@ -1012,6 +1012,39 @@ class TestTextMessageHandler:
         assert seen == [(sender.get_public_key(), TXT_TYPE_PLAIN, 0x5EEDBEEF)]
         assert self.event_service.publish_sync.called
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("answer, sends", [(True, 1), (False, 0)])
+    async def test_deferred_ack_policy_sends_only_on_yes(self, answer, sends):
+        """A room server ACKs a post only once it is stored (addPost precedes
+        the ACK in simple_room_server), so the owner may answer later."""
+        loop = asyncio.get_running_loop()
+        decision = loop.create_future()
+        self.handler._should_ack = lambda *_a: decision
+        packet, _sender = self._typed_dm(TXT_TYPE_PLAIN, flood=False, text="hi")
+
+        await self.handler(packet)
+        await asyncio.sleep(0.6)
+        assert self.send_packet_fn.call_count == 0  # still waiting on the owner
+
+        decision.set_result(answer)
+        await self._wait_for_sends(1)
+        if not sends:
+            await asyncio.sleep(0.1)
+        assert self.send_packet_fn.call_count == sends
+
+    @pytest.mark.asyncio
+    async def test_deferred_ack_policy_never_answered_withholds(self, monkeypatch):
+        from openhop_core.node.handlers import text as text_module
+
+        monkeypatch.setattr(text_module, "ACK_GATE_TIMEOUT_S", 0.05)
+        self.handler._should_ack = lambda *_a: asyncio.get_running_loop().create_future()
+        packet, _sender = self._typed_dm(TXT_TYPE_PLAIN, flood=False, text="hi")
+
+        await self.handler(packet)
+        await asyncio.sleep(1.0)
+
+        assert self.send_packet_fn.call_count == 0
+
     def _server_ack_dm(self, *, flood: bool, out_path=None, text="post"):
         self.handler._server_acks = True
         packet, sender = self._typed_dm(TXT_TYPE_PLAIN, flood=flood, text=text)

@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 
 from ...protocol import CryptoUtils, Identity, Packet, PacketBuilder, PathUtils
 from ...protocol.constants import (
@@ -29,6 +30,10 @@ MULTI_ACK_STAGGER_MS = 300
 SUPPORTED_TXT_TYPES = frozenset(
     (TXT_TYPE_PLAIN, TXT_TYPE_CLI_DATA, TXT_TYPE_SIGNED_PLAIN, TXT_TYPE_CLI_COMMAND)
 )
+
+
+# How long a deferred ACK decision (see ``should_ack_fn``) may take.
+ACK_GATE_TIMEOUT_S = 10.0
 
 
 class TextMessageHandler(BaseHandler):
@@ -70,6 +75,12 @@ class TextMessageHandler(BaseHandler):
         # judge again on delivery. An exception is treated as "do not ACK" --
         # an ACK asserts acceptance, and asserting that on a broken hook is the
         # worse failure.
+        #
+        # It may instead return an awaitable resolving to bool, when the answer
+        # depends on work the owner does after delivery (a room server ACKs a
+        # post only once it is stored, as firmware's addPost precedes its ACK).
+        # The ACK then waits, after its usual delay, for that answer; one not
+        # given within ACK_GATE_TIMEOUT_S withholds the ACK.
         self._should_ack = should_ack_fn
         # MeshCore 1.19 hooks for a *server* owner, run on an authenticated
         # plaintext before anything is acknowledged, delivered or recorded, in
@@ -285,23 +296,42 @@ class TextMessageHandler(BaseHandler):
             (ack_packet, (base_delay_ms + MULTI_ACK_STAGGER_MS) / 1000.0),
         ]
 
-    def _ack_allowed(self, sender_pubkey: bytes, txt_type: int, sender_timestamp: int) -> bool:
+    def _ack_allowed(self, sender_pubkey: bytes, txt_type: int, sender_timestamp: int):
         """Ask the owner whether this message earns a delivery ACK.
 
         No policy means the BaseChatMesh rule this handler already implements,
         which is correct for a chat node. See ``should_ack_fn`` in ``__init__``.
+        Returns a bool, or a future when the owner defers its answer.
         """
         if self._should_ack is None:
             return True
         try:
-            return bool(self._should_ack(sender_pubkey, txt_type, sender_timestamp))
+            decision = self._should_ack(sender_pubkey, txt_type, sender_timestamp)
         except Exception as e:
             self.log(f"ACK policy raised, withholding ACK: {e}")
             return False
+        if inspect.isawaitable(decision):
+            # Shared by every ACK copy scheduled for this message.
+            return asyncio.ensure_future(decision)
+        return bool(decision)
 
-    async def _send_delayed_ack(self, pkt, delay_s, timestamp_int) -> None:
-        """Send a single ACK packet after ``delay_s`` seconds (best-effort)."""
+    async def _ack_gate_passes(self, gate) -> bool:
+        try:
+            return bool(await asyncio.wait_for(asyncio.shield(gate), ACK_GATE_TIMEOUT_S))
+        except asyncio.TimeoutError:
+            self.log("ACK decision not given in time, withholding ACK")
+        except Exception as e:
+            self.log(f"ACK decision failed, withholding ACK: {e}")
+        return False
+
+    async def _send_delayed_ack(self, pkt, delay_s, timestamp_int, gate=None) -> None:
+        """Send a single ACK packet after ``delay_s`` seconds (best-effort).
+
+        With a ``gate`` (a deferred ACK decision), send only once it says yes.
+        """
         await asyncio.sleep(delay_s)
+        if gate is not None and not await self._ack_gate_passes(gate):
+            return
         try:
             await self.send_packet(pkt, wait_for_ack=False)
             self.log(
@@ -477,9 +507,14 @@ class TextMessageHandler(BaseHandler):
             txt_type, decrypted, message_body, sender_pubkey, timestamp_int, flags
         )
 
-        if ack_hash is not None and not self._ack_allowed(sender_pubkey, txt_type, timestamp_int):
-            self.log(f"ACK for txt_type={txt_type} vetoed by the owner's policy")
-            ack_hash = None
+        ack_gate = None
+        if ack_hash is not None:
+            decision = self._ack_allowed(sender_pubkey, txt_type, timestamp_int)
+            if decision is False:
+                self.log(f"ACK for txt_type={txt_type} vetoed by the owner's policy")
+                ack_hash = None
+            elif decision is not True:
+                ack_gate = decision
 
         if ack_hash is not None:
             scheduled = self._build_ack_responses(
@@ -493,7 +528,7 @@ class TextMessageHandler(BaseHandler):
             )
             # Schedule each ACK to be sent after its delay (non-blocking)
             for pkt, delay_s in scheduled:
-                asyncio.create_task(self._send_delayed_ack(pkt, delay_s, timestamp_int))
+                asyncio.create_task(self._send_delayed_ack(pkt, delay_s, timestamp_int, ack_gate))
         else:
             self.log(f"Skipping ACK for txt_type={txt_type} (non-delivery-acked type)")
 
