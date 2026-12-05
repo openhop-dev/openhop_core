@@ -104,6 +104,7 @@ def _status_radio(radio_class: type[Any], **transport_fields):
         "_initialized": True,
         "frequency": 869_618_000,
         "tx_power": 22,
+        "tx_power_actual": None,
         "spreading_factor": 8,
         "bandwidth": 62_500,
         "coding_rate": 8,
