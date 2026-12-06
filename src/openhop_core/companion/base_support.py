@@ -71,6 +71,7 @@ PUSH_CALLBACK_KEYS = [
     "channel_data_event",
     "advert_received",
     "contact_path_updated",
+    "message_sent",
     "send_confirmed",
     "trace_received",
     "node_discovered",
@@ -84,6 +85,9 @@ PUSH_CALLBACK_KEYS = [
     "contact_deleted",
     "contacts_full",
     "channel_updated",
+    # The companion reloaded its settings for a `reboot` (CMD_REBOOT or the CLI);
+    # a frame server drops its client so the app re-syncs, as after a real reboot.
+    "reboot",
 ]
 
 

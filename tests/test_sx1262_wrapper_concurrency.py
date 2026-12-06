@@ -32,6 +32,7 @@ import contextlib
 import random
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 
 import pytest
@@ -437,6 +438,98 @@ class TestIrqSuppressionDuringTx:
 class TestIrqTrampoline:
     """_irq_trampoline schedules the real handler on the event loop."""
 
+    @pytest.fixture
+    def level_irq_pin(self):
+        from openhop_core.hardware.ch341.ch341_gpio_manager import CH341GPIOPin
+
+        pin = CH341GPIOPin(None, 6, is_output=False)
+        pin._interrupt_edge = "high"
+        return pin
+
+    async def test_asserted_irq_does_not_queue_duplicate_handlers(self, radio, level_irq_pin):
+        radio.irq_pin = level_irq_pin
+        handled = []
+        radio._handle_interrupt = lambda: handled.append(True)
+
+        for _ in range(100):
+            radio._irq_trampoline()
+        await asyncio.sleep(0)
+        assert handled == [True]
+
+        # A subsequent assertion must still be serviced after the queued call ran.
+        radio._irq_trampoline()
+        await asyncio.sleep(0)
+        assert handled == [True, True]
+
+    async def test_failed_irq_scheduling_does_not_block_later_interrupts(
+        self, radio, level_irq_pin
+    ):
+        radio.irq_pin = level_irq_pin
+        handled = []
+        radio._handle_interrupt = lambda: handled.append(True)
+        with patch.object(
+            radio._event_loop, "call_soon_threadsafe", side_effect=RuntimeError("schedule failed")
+        ):
+            radio._irq_trampoline()
+
+        radio._irq_trampoline()
+        await asyncio.sleep(0)
+        assert handled == [True]
+
+    async def test_native_gpio_edges_are_not_coalesced(self, radio):
+        radio.irq_pin = SimpleNamespace(_interrupt_edge="rising")
+        handled = []
+        radio._handle_interrupt = lambda: handled.append(True)
+        radio._irq_trampoline()
+        radio._irq_trampoline()
+        await asyncio.sleep(0)
+        assert handled == [True, True]
+
+    async def test_closed_loop_does_not_leave_level_irq_dispatch_blocked(
+        self, radio, level_irq_pin
+    ):
+        radio.irq_pin = level_irq_pin
+        handled = []
+        radio._handle_interrupt = lambda: handled.append(True)
+        abandoned_loop = asyncio.new_event_loop()
+        radio._event_loop = abandoned_loop
+        try:
+            radio._irq_trampoline()
+        finally:
+            abandoned_loop.close()  # Discards the callback without running its finally.
+
+        radio._event_loop = asyncio.get_running_loop()
+        radio._irq_trampoline()
+        await asyncio.sleep(0)
+        assert handled == [True]
+
+    @pytest.mark.parametrize("handler_fails", [False, True])
+    async def test_irq_signals_backend_completion_after_handler(self, radio, handler_fails):
+        events = []
+        errors = []
+        radio.irq_pin = SimpleNamespace(
+            begin_irq_dispatch=lambda _loop: lambda: events.append("complete")
+        )
+
+        def handle_irq():
+            events.append("handler")
+            if handler_fails:
+                raise RuntimeError("handler failed")
+
+        radio._handle_interrupt = handle_irq
+        loop = asyncio.get_running_loop()
+        previous = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, context: errors.append(context["exception"]))
+        try:
+            radio._irq_trampoline()
+            assert events == []
+            await asyncio.sleep(0)
+        finally:
+            loop.set_exception_handler(previous)
+
+        assert events == ["handler", "complete"]
+        assert len(errors) == int(handler_fails)
+
     async def test_trampoline_does_not_call_handler_inline(self, radio):
         called = []
         radio._handle_interrupt = lambda: called.append(True)
@@ -605,6 +698,27 @@ class TestTransmissionLifecycle:
         with pytest.raises(RuntimeError):
             await radio.send(b"data")
         mock_lora.request.assert_called_with(mock_lora.RX_CONTINUOUS)
+
+    async def test_tx_buffer_busy_cleared_on_tx_timeout(self, radio):
+        radio.perform_cad = AsyncMock(return_value=False)
+        radio._wait_for_transmission_complete = AsyncMock(return_value=False)
+        with pytest.raises(RuntimeError):
+            await radio.send(b"data")
+        assert radio._tx_buffer_busy is False
+
+    async def test_tx_buffer_busy_cleared_when_tx_raises(self, radio):
+        radio.perform_cad = AsyncMock(return_value=False)
+        radio._wait_for_transmission_complete = AsyncMock(
+            side_effect=OSError("bus error")
+        )
+        with pytest.raises(OSError, match="bus error"):
+            await radio.send(b"data")
+        assert radio._tx_buffer_busy is False
+
+    async def test_tx_buffer_busy_cleared_on_success(self, radio, mock_lora):
+        _make_tx_succeed(radio, mock_lora)
+        await radio.send(b"data")
+        assert radio._tx_buffer_busy is False
 
     async def test_execute_transmission_busy_forever_returns_false(
         self, radio, mock_lora
@@ -1104,6 +1218,31 @@ class TestNoiseFloorSampling:
             radio._sample_noise_floor()
         radio.lora.getRssiInst.assert_not_called()
 
+    @pytest.mark.parametrize(
+        "marker", [IRQ_PREAMBLE_DETECTED, IRQ_SYNC_WORD_VALID, IRQ_HEADER_VALID]
+    )
+    def test_no_sample_after_progress_irq_is_cleared(self, radio, mock_lora, marker):
+        # The handler clears the hardware flags, so only the software latch
+        # still shows the in-flight packet.
+        irq = {"status": marker}
+        mock_lora.getIrqStatus.side_effect = lambda: irq["status"]
+        mock_lora.clearIrqStatus.side_effect = lambda mask: irq.update(
+            status=irq["status"] & ~mask
+        )
+        with patch(
+            "openhop_core.hardware.sx1262_wrapper.time.monotonic", return_value=1000.0
+        ):
+            radio._handle_interrupt()
+            assert irq["status"] == 0
+            assert radio.is_receiving_packet()
+            assert radio._pending_rx_irq_status == 0
+            with patch(
+                "openhop_core.hardware.sx1262_wrapper.time.time", return_value=2000.0
+            ):
+                radio._sample_noise_floor()
+        mock_lora.getRssiInst.assert_not_called()
+        assert radio._num_floor_samples == 0
+
     def test_no_sample_with_pending_rx_irq_status(self, radio):
         radio._pending_rx_irq_status = IRQ_RX_DONE
         with patch("openhop_core.hardware.sx1262_wrapper.time.time", return_value=30.0):
@@ -1234,6 +1373,21 @@ class TestNoiseFloorSampling:
         radio._noise_floor = -120.0
         radio._num_floor_samples = 1
         assert radio.get_noise_floor() == pytest.approx(-120.0)
+
+    def test_get_cached_noise_floor_survives_the_tx_lock(self, radio):
+        radio._noise_floor = -120.0  # reset sentinel, not a reading
+        radio._num_floor_samples = 0
+        assert radio.get_cached_noise_floor() is None
+
+        radio._noise_floor = -101.5
+        radio._num_floor_samples = 3
+        radio._tx_lock = MagicMock()
+        radio._tx_lock.locked.return_value = True
+        assert radio.get_noise_floor() is None
+        assert radio.get_cached_noise_floor() == pytest.approx(-101.5)
+
+        radio._initialized = False
+        assert radio.get_cached_noise_floor() is None
 
 
 # ===========================================================================
@@ -1410,6 +1564,39 @@ class TestEventOrdering:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
+
+    async def test_rx_done_survives_later_progress_irq_before_rx_task_runs(
+        self, radio, mock_lora
+    ):
+        """A PREAMBLE/HEADER_VALID IRQ must not steal the latched RX_DONE event."""
+        received = []
+        radio.set_rx_callback(received.append)
+
+        mock_lora.getRxBufferStatus.return_value = (4, 0x80)
+        mock_lora.readBuffer.return_value = list(b"test")
+
+        mock_lora.getIrqStatus.return_value = IRQ_RX_DONE
+        radio._handle_interrupt()
+
+        # A new reception starts before the async RX task gets scheduled; this
+        # overwrites _last_irq_status but must not lose the latched RX_DONE.
+        mock_lora.getIrqStatus.return_value = IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID
+        radio._handle_interrupt()
+        assert radio._last_irq_status == IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID
+        assert radio._pending_rx_irq_status & IRQ_RX_DONE
+
+        radio._rx_done_event.set()
+        task = asyncio.get_running_loop().create_task(radio._rx_irq_background_task())
+        try:
+            await _wait_condition(lambda: received == [b"test"], timeout=1.0)
+        finally:
+            radio._initialized = False
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+        # The latch must not remain stale once the event has been consumed.
+        assert radio._pending_rx_irq_status == 0
 
     async def test_standalone_cad_acquires_tx_lock_before_pending_rx_drain(
         self, radio, mock_lora
@@ -2916,14 +3103,22 @@ class TestCoverageSecondPass:
         radio._last_irq_status = IRQ_RX_DONE
         with caplog.at_level(logging.WARNING, logger="SX1262_wrapper"):
             radio._rx_done_event.set()
-            await asyncio.sleep(0.05)
+
+            def warned():
+                return any(
+                    "No RX callback registered" in r.getMessage() for r in caplog.records
+                )
+
+            # Wait for the warning rather than a fixed delay; slow CI runners lag.
+            for _ in range(200):
+                if warned():
+                    break
+                await asyncio.sleep(0.01)
         radio._initialized = False
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
-        assert any(
-            "No RX callback registered" in r.getMessage() for r in caplog.records
-        )
+        assert warned()
 
     @pytest.mark.parametrize(
         "irq", [IRQ_PREAMBLE_DETECTED, IRQ_SYNC_WORD_VALID, IRQ_HEADER_VALID, 0x0000]

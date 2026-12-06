@@ -1,4 +1,16 @@
+minimum_pre_commit_version: "3.2.0"
+
 repos:
+  - repo: local
+    hooks:
+      - id: dev-version
+        name: bump checked-in dev versions
+        entry: python scripts/precommit-dev-version.py
+        language: python
+        pass_filenames: false
+        always_run: true
+        stages: [pre-commit]
+
   # Generic file hygiene checks
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v4.4.0

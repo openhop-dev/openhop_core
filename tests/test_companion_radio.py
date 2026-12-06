@@ -363,7 +363,7 @@ class TestCompanionRadioMisc:
         radio = MockRadio()
         comp = CompanionRadio(radio, LocalIdentity())
         result = await comp.send_channel_message(0, "Hi")
-        assert result is False
+        assert result.success is False
 
 
 # ---------------------------------------------------------------------------
@@ -465,6 +465,22 @@ class TestCompanionRadioPathAndControl:
         assert path_updated_calls[0].out_path_len == path_len
         assert path_updated_calls[0].out_path == path_bytes
 
+    async def test_contact_path_updated_moves_lastmod(self):
+        """A learned path moves lastmod, so a listing since the old cursor returns it."""
+        radio = MockRadio()
+        comp = CompanionRadio(radio, LocalIdentity())
+        pub = b"\x22" * 32
+        comp.contacts.add(
+            Contact(public_key=pub, name="test", adv_type=ADV_TYPE_CHAT, lastmod=1000)
+        )
+
+        proto = comp.node.dispatcher.protocol_response_handler
+        cb_result = proto._contact_path_updated_callback(pub, 2, bytes([0x01, 0x02]))
+        if hasattr(cb_result, "__await__"):
+            await cb_result
+
+        assert [c.public_key for c in comp.get_contacts(since=1001)] == [pub]
+
 
 # ---------------------------------------------------------------------------
 # Stats and config
@@ -489,6 +505,26 @@ class TestCompanionRadioStats:
         assert "flood_tx" in tot
         assert "direct_rx" in tot
         assert "tx_errors" in tot
+
+    def test_get_stats_radio_surfaces_cached_noise_floor(self):
+        class NoiseRadio(MockRadio):
+            def get_cached_noise_floor(self):
+                return -119.5
+
+        radio_stats = CompanionRadio(NoiseRadio(), LocalIdentity()).get_stats(1)
+        assert radio_stats["noise_floor"] == -119.5
+
+    def test_get_stats_radio_omits_noise_floor_without_a_measurement(self):
+        class NoNoiseYetRadio(MockRadio):
+            def get_cached_noise_floor(self):
+                return None
+
+        class BlockingOnlyRadio(MockRadio):
+            def get_noise_floor(self):
+                raise AssertionError("blocking get_noise_floor called")
+
+        for radio in (NoNoiseYetRadio(), BlockingOnlyRadio(), MockRadio()):
+            assert "noise_floor" not in CompanionRadio(radio, LocalIdentity()).get_stats(1)
 
 
 # ---------------------------------------------------------------------------

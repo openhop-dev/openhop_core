@@ -39,6 +39,7 @@ import threading
 import time
 from typing import Callable, Optional
 
+from .frame_rf_frontend import FrameRfControls
 from .protocol_constants import (
     CMD_AUTH,
     CMD_AUTH_OK,
@@ -66,6 +67,7 @@ from .protocol_constants import (
     MAX_LORA_PAYLOAD,
     PROTO_SYNC,
     RADIO_CONFIG_FMT,
+    RADIO_CONFIG_SIZE,
     STATUS_RESP_FMT,
     STATUS_RESP_SIZE,
     build_cad_params_payload,
@@ -95,7 +97,7 @@ else:
         pass
 
 
-class TCPLoRaRadio(_RadioBase):
+class TCPLoRaRadio(_RadioBase, FrameRfControls):
     """TCP LoRa Radio — openhop_core LoRaRadio interface over Wi-Fi/TCP.
 
     Communicates with an openHop Modem in Wi-Fi STA mode. Provides the
@@ -120,6 +122,7 @@ class TCPLoRaRadio(_RadioBase):
         lbt_max_wait_seconds: float = 4.0,
         lbt_retry_interval_ms: int = 200,
         connect_timeout: float = 5.0,
+        radio_config: Optional[dict] = None,
     ):
         self.host = host
         self.port = port
@@ -132,6 +135,7 @@ class TCPLoRaRadio(_RadioBase):
         self.spreading_factor = spreading_factor
         self.coding_rate = coding_rate
         self.tx_power = tx_power
+        self.tx_power_actual: Optional[int] = None
         self.sync_word = sync_word
         self.preamble_length = preamble_length
 
@@ -198,6 +202,7 @@ class TCPLoRaRadio(_RadioBase):
             f"bw={bandwidth / 1000:.0f}kHz, power={tx_power}dBm, "
             f"syncword=0x{sync_word:04X}"
         )
+        self._init_rf_controls(radio_config)
 
     # ══════════════════════════════════════════════════════════
     # LoRaRadio interface
@@ -460,7 +465,8 @@ class TCPLoRaRadio(_RadioBase):
         return {
             "initialized": self._initialized,
             "frequency": self.frequency,
-            "tx_power": self.tx_power,
+            "tx_power": self.tx_power_actual if self.tx_power_actual is not None else self.tx_power,
+            "tx_power_requested": self.tx_power,
             "spreading_factor": self.spreading_factor,
             "bandwidth": self.bandwidth,
             "coding_rate": self.coding_rate,
@@ -586,6 +592,7 @@ class TCPLoRaRadio(_RadioBase):
             self._rx_thread.join(timeout=2.0)
 
         self._close_sock()
+        self._rf_reconnecting = False
         logger.info("TCPLoRaRadio cleanup complete")
 
     # ══════════════════════════════════════════════════════════
@@ -593,6 +600,8 @@ class TCPLoRaRadio(_RadioBase):
     # ══════════════════════════════════════════════════════════
 
     def _close_sock(self):
+        self._rf_reconnecting = True
+        self._rf_retire_link()
         if self._sock is not None:
             try:
                 self._sock.close()
@@ -642,6 +651,18 @@ class TCPLoRaRadio(_RadioBase):
                 return True
         return False
 
+    def _record_config_response(self, payload: bytes) -> bool:
+        """Record modem-reported power without overwriting the requested setting."""
+        if len(payload) < RADIO_CONFIG_SIZE:
+            logger.warning("Invalid CONFIG_RESP length: %d", len(payload))
+            return False
+        self.tx_power_actual = struct.unpack_from(RADIO_CONFIG_FMT, payload)[4]
+        if self.tx_power_actual != self.tx_power:
+            logger.info(
+                "Modem TX power: %ddBm (requested %ddBm)", self.tx_power_actual, self.tx_power
+            )
+        return True
+
     def _apply_config_sync(self) -> bool:
         payload = struct.pack(
             RADIO_CONFIG_FMT,
@@ -664,14 +685,17 @@ class TCPLoRaRadio(_RadioBase):
                 continue
             cmd, payload = resp
             if cmd == CMD_CONFIG_RESP:
+                if not self._record_config_response(payload):
+                    return False
                 logger.info(
                     f"Radio configured: {self.frequency / 1e6:.1f}MHz "
                     f"SF{self.spreading_factor} BW{self.bandwidth / 1000:.0f}kHz "
-                    f"{self.tx_power}dBm sync=0x{self.sync_word:04X} "
+                    f"{self.tx_power_actual}dBm sync=0x{self.sync_word:04X} "
                     f"pre={self.preamble_length}"
                 )
                 if not self._apply_cad_config_sync():
                     logger.warning("Radio configured but cached CAD settings were not restored")
+                self.apply_saved_rf_controls()
                 return True
             if cmd == CMD_ERROR:
                 err = payload[0] if payload else 0xFF
@@ -774,6 +798,7 @@ class TCPLoRaRadio(_RadioBase):
         Does NOT start a new RX worker (we are already in one); does NOT flip
         self._initialized (the radio is still the same instance from the host's
         point of view). Used by _reconnect_with_backoff after a dropped link."""
+        self._rf_reconnecting = True
         try:
             self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self._sock.settimeout(self.connect_timeout)
@@ -797,9 +822,18 @@ class TCPLoRaRadio(_RadioBase):
             logger.error(f"Reconnect socket open failed: {e}")
             self._close_sock()
             return False
+        finally:
+            self._rf_reconnecting = False
 
     def _reconnect_with_backoff(self) -> bool:
         """Exponential backoff (1, 2, 5, 10, 30 s) until socket is up or stop_event fires."""
+        self._rf_reconnecting = True
+        try:
+            return self._reconnect_attempts_with_backoff()
+        finally:
+            self._rf_reconnecting = False
+
+    def _reconnect_attempts_with_backoff(self) -> bool:
         for delay in (1.0, 2.0, 5.0, 10.0, 30.0):
             if self._stop_event.is_set():
                 return False
@@ -956,10 +990,15 @@ class TCPLoRaRadio(_RadioBase):
                 logger.warning(f"Modem error: 0x{err_code:02X}")
             self._last_modem_error = err_code
             with self._response_lock:
-                for evt_cmd, evt in list(self._response_events.items()):
-                    self._response_data[evt_cmd] = None
-                    if self._event_loop:
-                        self._event_loop.call_soon_threadsafe(evt.set)
+                if self._deliver_waiting_frame(CMD_ERROR, payload):
+                    pass
+                elif self._rf_note_unsolicited(CMD_ERROR, payload):
+                    pass
+                else:
+                    for evt_cmd, evt in list(self._response_events.items()):
+                        self._response_data[evt_cmd] = None
+                        if self._event_loop:
+                            self._event_loop.call_soon_threadsafe(evt.set)
 
         elif cmd == CMD_TX_FAIL:
             # The TX request reached the radio but the chip never asserted
@@ -976,11 +1015,8 @@ class TCPLoRaRadio(_RadioBase):
 
         else:
             with self._response_lock:
-                if cmd in self._response_events:
-                    self._response_data[cmd] = payload
-                    evt = self._response_events[cmd]
-                    if self._event_loop:
-                        self._event_loop.call_soon_threadsafe(evt.set)
+                if not self._deliver_waiting_frame(cmd, payload):
+                    self._rf_note_unsolicited(cmd, payload)
 
     # ── Async command/response ────────────────────────────────
 
@@ -991,8 +1027,15 @@ class TCPLoRaRadio(_RadioBase):
         expect_cmd: int,
         timeout: float = 5.0,
     ) -> Optional[bytes]:
+        deadline = time.monotonic() + timeout
         async with self._command_lock:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not await self._rf_wait_clean_async(remaining):
+                return None
             if self._sock is None:
+                return None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 return None
 
             if self._event_loop is None:
@@ -1015,7 +1058,7 @@ class TCPLoRaRadio(_RadioBase):
                     return None
 
                 try:
-                    await asyncio.wait_for(evt.wait(), timeout=timeout)
+                    await asyncio.wait_for(evt.wait(), timeout=max(0, deadline - time.monotonic()))
                 except asyncio.TimeoutError:
                     logger.warning(f"Timeout: cmd=0x{cmd:02X} → expected 0x{expect_cmd:02X}")
                     return None
@@ -1081,6 +1124,14 @@ class TCPLoRaRadio(_RadioBase):
             logger.error(f"Cross-thread config push error: {e}", exc_info=True)
             return False
 
+    async def _send_config_live(self, payload: bytes):
+        response = await self._send_command(
+            CMD_SET_CONFIG, payload, expect_cmd=CMD_CONFIG_RESP, timeout=5.0
+        )
+        if response is None or not self._record_config_response(response):
+            return None
+        return response
+
     def _push_config_live(self, changed: str) -> bool:
         if not self._initialized:
             return True
@@ -1097,10 +1148,10 @@ class TCPLoRaRadio(_RadioBase):
             self.preamble_length,
         )
         ok = self._run_async_safe(
-            self._send_command(CMD_SET_CONFIG, payload, expect_cmd=CMD_CONFIG_RESP, timeout=5.0),
+            self._send_config_live(payload),
             wait_timeout=6.0,
         )
-        logger.info(f"Live config push ({changed}): {'OK' if ok else 'TIMEOUT'}")
+        logger.info(f"Live config push ({changed}): {'OK' if ok else 'FAILED'}")
         return ok
 
     def set_frequency(self, frequency: int) -> bool:

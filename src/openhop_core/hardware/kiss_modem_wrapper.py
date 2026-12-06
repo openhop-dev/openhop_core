@@ -102,6 +102,14 @@ HW_CMD_PING = 0x17
 HW_CMD_REBOOT = 0x18
 HW_CMD_SET_SIGNAL_REPORT = 0x19
 HW_CMD_GET_SIGNAL_REPORT = 0x1A
+# Protocol v2 (KISS_FIRMWARE_VERSION 2). Older firmware answers these with UNKNOWN_CMD.
+HW_CMD_GET_CAPABILITIES = 0x1B
+HW_CMD_SET_AGC_RESET_INTERVAL = 0x1C
+HW_CMD_GET_AGC_RESET_INTERVAL = 0x1D
+HW_CMD_SET_FEM_STATE = 0x1E
+HW_CMD_GET_FEM_STATE = 0x1F
+HW_CMD_SET_RX_BOOSTED_GAIN = 0x20
+HW_CMD_GET_RX_BOOSTED_GAIN = 0x21
 
 # SetHardware response sub-commands (TNC -> Host)
 # Spec: response = command | 0x80 for command responses; 0xF0+ for generic/unsolicited
@@ -131,6 +139,28 @@ HW_RESP_ERROR = 0xF1
 HW_RESP_TX_DONE = 0xF8  # Unsolicited
 HW_RESP_RX_META = 0xF9  # Unsolicited
 HW_RESP_SIGNAL_REPORT = 0x9A  # HW_CMD_GET_SIGNAL_REPORT | 0x80
+HW_RESP_CAPABILITIES = 0x9B  # HW_CMD_GET_CAPABILITIES | 0x80
+# SET_AGC_RESET_INTERVAL, SET_FEM_STATE and SET_RX_BOOSTED_GAIN reply with GET-form
+# codes; 0x9C, 0x9E and 0xA0 are never sent.
+HW_RESP_AGC_RESET_INTERVAL = 0x9D  # HW_CMD_GET_AGC_RESET_INTERVAL | 0x80
+HW_RESP_FEM_STATE = 0x9F  # HW_CMD_GET_FEM_STATE | 0x80
+HW_RESP_RX_BOOSTED_GAIN = 0xA1  # HW_CMD_GET_RX_BOOSTED_GAIN | 0x80; also answers the Set
+
+# GetCapabilities feature bits (uint32 LE). Probe these rather than inferring from the
+# firmware version: boards on the same version expose different hardware controls.
+HW_CAP_AGC_RESET = 1 << 0
+HW_CAP_FEM_RX_GAIN = 1 << 1
+HW_CAP_FEM_TX_GAIN = 1 << 2
+# The radio chip's own boosted RX gain (MeshCore radio.rxgain), separate from FEM RX gain.
+HW_CAP_RX_BOOSTED_GAIN = 1 << 3
+
+# SetFemState / FemState bit masks
+HW_FEM_RX_GAIN = 1 << 0  # external LNA enabled
+HW_FEM_TX_GAIN = 1 << 1  # external PA high gain enabled
+
+# AGC reset interval: 0 disables; firmware rounds down to a multiple of 4 s.
+AGC_RESET_INTERVAL_MAX_SEC = 1020
+AGC_RESET_INTERVAL_STEP_SEC = 4
 
 # Backward-compatible aliases (same values as HW_*)
 CMD_GET_IDENTITY = HW_CMD_GET_IDENTITY
@@ -193,6 +223,8 @@ HW_ERR_ENCRYPT_FAILED = 0x06
 # so TX_BUSY is never a verdict on the in-flight frame; only TX_DONE is, and firmware
 # retains a TX_DONE until it can be queued rather than dropping it.
 HW_ERR_TX_BUSY = 0x07
+# Command known, but this board cannot do it (e.g. FEM gain on a board without one).
+HW_ERR_UNSUPPORTED = 0x08
 
 ERR_INVALID_LENGTH = HW_ERR_INVALID_LENGTH
 ERR_INVALID_PARAM = HW_ERR_INVALID_PARAM
@@ -201,6 +233,7 @@ ERR_MAC_FAILED = HW_ERR_MAC_FAILED
 ERR_UNKNOWN_CMD = HW_ERR_UNKNOWN_CMD
 ERR_ENCRYPT_FAILED = HW_ERR_ENCRYPT_FAILED
 ERR_TX_BUSY = HW_ERR_TX_BUSY
+ERR_UNSUPPORTED = HW_ERR_UNSUPPORTED
 
 # Buffer and timing constants
 MAX_FRAME_SIZE = 512
@@ -215,6 +248,7 @@ DEFAULT_TIMEOUT = 1.0
 # instead of busy-polling, while still checking stop_event promptly on shutdown. The actual
 # port timeout is min(this, self.timeout) so a caller-supplied lower timeout still wins.
 RX_READ_TIMEOUT_S = 0.1
+SERIAL_WRITE_TIMEOUT_S = 2.0
 RESPONSE_TIMEOUT = 5.0  # Timeout for command responses
 # Max time a received Data frame waits for its trailing RxMeta before being
 # dispatched with sentinel metrics. RxMeta is only emitted when signal reporting
@@ -266,9 +300,26 @@ class KissModemWrapper(LoRaRadio):
 
     # Some SetHardware setters answer with the GET-form response code rather than
     # the setter's own command|0x80. SET_SIGNAL_REPORT (0x19) replies with
-    # HW_RESP(HW_CMD_GET_SIGNAL_REPORT) = 0x9A.
+    # HW_RESP(HW_CMD_GET_SIGNAL_REPORT) = 0x9A; the v2 setters follow suit.
     _SETHW_EXTRA_ACCEPT_RESP: dict[int, int] = {
         HW_CMD_SET_SIGNAL_REPORT: HW_RESP_SIGNAL_REPORT,
+        HW_CMD_SET_AGC_RESET_INTERVAL: HW_RESP_AGC_RESET_INTERVAL,
+        HW_CMD_SET_FEM_STATE: HW_RESP_FEM_STATE,
+        HW_CMD_SET_RX_BOOSTED_GAIN: HW_RESP_RX_BOOSTED_GAIN,
+    }
+
+    # Commands whose reply is a snapshot of modem state that shares its code with
+    # other requests (0x9D, 0x9F) and carries no request id. A queued reply for one
+    # of these is a leftover from an earlier timed-out request -- a deferred
+    # SetFemState answers only when the in-flight TX ends -- so it is discarded
+    # rather than returned as this request's answer.
+    _SETHW_FRESH_REPLY_ONLY: set[int] = {
+        HW_CMD_SET_AGC_RESET_INTERVAL,
+        HW_CMD_GET_AGC_RESET_INTERVAL,
+        HW_CMD_SET_FEM_STATE,
+        HW_CMD_GET_FEM_STATE,
+        HW_CMD_SET_RX_BOOSTED_GAIN,
+        HW_CMD_GET_RX_BOOSTED_GAIN,
     }
 
     def __init__(
@@ -299,7 +350,12 @@ class KissModemWrapper(LoRaRadio):
                          power (or tx_power), tx_delay_ms (KISS key-up delay in ms;
                          default 50), kiss_persistence (0-255), kiss_slottime_ms,
                          kiss_txtail_ms (post-TX hold), kiss_full_duplex (bool),
-                         and SetHardware options as needed
+                         agc_reset_interval_seconds (0-1020, 0 disables),
+                         fem_rx_gain (bool), fem_tx_gain (bool),
+                         rx_boosted_gain (bool), and SetHardware
+                         options as needed. The AGC/FEM keys are optional: when
+                         absent the modem keeps its firmware/board default. They
+                         are re-applied after every reconnect.
             auto_configure: If True, automatically configure radio on connect
             lbt_enabled: If True, run Listen-Before-Talk before each send (default False).
                          For standard half-duplex the modem firmware performs p-persistent
@@ -307,6 +363,12 @@ class KissModemWrapper(LoRaRadio):
                          of full-duplex modem on a physically half-duplex link, where a
                          host "is channel busy?" check can delay submitting the next frame
                          to avoid collisions.
+            usb_reset_on_connect: If True, pulse DTR during modem startup. Off by
+                         default, and never inferred from the port path: dropping
+                         DTR while RTS is asserted resets most ESP32 boards
+                         (auto-reset circuits on CP210x/CH340 bridges, and the
+                         on-chip logic of ESP32-S3 native USB-Serial-JTAG), and a
+                         native-USB modem then re-enumerates under the open port.
         """
         self.port = port
         self.baudrate = baudrate
@@ -316,10 +378,7 @@ class KissModemWrapper(LoRaRadio):
         self.connect_retries = max(1, int(connect_retries))
         self.post_open_delay_ms = max(0, int(post_open_delay_ms))
         self.startup_retry_budget_sec = max(1.0, float(startup_retry_budget_sec))
-        if usb_reset_on_connect is None:
-            self.usb_reset_on_connect = str(port).startswith("/dev/serial/by-id/")
-        else:
-            self.usb_reset_on_connect = bool(usb_reset_on_connect)
+        self.usb_reset_on_connect = bool(usb_reset_on_connect)
         self._shutting_down = False
 
         self.radio_config = radio_config or {}
@@ -422,6 +481,9 @@ class KissModemWrapper(LoRaRadio):
         self._expected_response_subcmds: Optional[set[int]] = None
         self._active_request_subcmd: Optional[int] = None
         self._response_queue: deque[tuple[int, bytes]] = deque(maxlen=32)
+        self._stale_state_replies: set[int] = set()
+        self._stale_state_drained = threading.Event()
+        self._stale_state_drained.set()
 
         # TX completion tracking
         # Single-flight DATA transmit: the modem holds one pending TX, so only one
@@ -461,6 +523,19 @@ class KissModemWrapper(LoRaRadio):
         # Modem info
         self.modem_version: Optional[int] = None
         self.modem_identity: Optional[bytes] = None
+        # GetCapabilities feature bits; None until probed, 0 on pre-v2 firmware.
+        self.modem_capabilities: Optional[int] = None
+        # AGC/FEM values the modem has confirmed on this link, keyed like radio_config.
+        # radio_config holds what should be applied (and is re-sent on reconnect);
+        # this holds only what a modem reply reported, and is cleared on reconnect.
+        self.applied_hardware_config: Dict[str, Any] = {}
+        # Receive errors the modem counted since this wrapper first connected,
+        # accumulated across modem resets and reconnects so it only ever rises,
+        # like SX1262Wrapper's counter. The modem's GetStats "errors" field is
+        # MeshCore's n_recv_errors: a failed readData(), which on its radios is a
+        # CRC mismatch. Refresh with refresh_crc_error_count().
+        self.crc_error_count = 0
+        self._modem_errors_seen: Optional[int] = None
 
     def set_event_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         """
@@ -500,6 +575,7 @@ class KissModemWrapper(LoRaRadio):
         """
         with self._connection_lock:
             self.stop_event.clear()
+            self._shutting_down = False
             self.is_connected = False
             if not self._open_serial_and_start_threads():
                 return False
@@ -516,6 +592,12 @@ class KissModemWrapper(LoRaRadio):
 
     def disconnect(self):
         """Disconnect from serial port and stop threads"""
+        # Interrupt startup before waiting for its connection lock.
+        self._shutting_down = True
+        self.stop_event.set()
+        self._response_event.set()
+        self._tx_done_event.set()
+        self._close_serial_connection()
         with self._connection_lock:
             self.stop_event.set()
             self.is_connected = False
@@ -537,16 +619,16 @@ class KissModemWrapper(LoRaRadio):
     def _open_serial_and_start_threads(self) -> bool:
         """Open serial device and start RX/TX workers."""
         try:
-            self._shutting_down = False
             # Drop any Data frames left over from a prior session so a stale payload
             # cannot pair with an RxMeta from the freshly opened link.
             self._clear_pending_rx()
-            self.serial_conn = serial.Serial(
+            conn = serial.Serial(
                 port=self.port,
                 baudrate=self.baudrate,
                 # Sole reader is _rx_worker, which does a short blocking read; cap the port
                 # timeout so it releases the GIL while idle yet stays shutdown-responsive.
                 timeout=min(self.timeout, RX_READ_TIMEOUT_S),
+                write_timeout=SERIAL_WRITE_TIMEOUT_S,
                 bytesize=serial.EIGHTBITS,
                 parity=serial.PARITY_NONE,
                 stopbits=serial.STOPBITS_ONE,
@@ -560,16 +642,21 @@ class KissModemWrapper(LoRaRadio):
                 dsrdtr=True,
                 rtscts=False,
             )
+            self.serial_conn = conn
             self.is_connected = False
 
-            self.rx_thread = threading.Thread(target=self._rx_worker, daemon=True)
-            self.tx_thread = threading.Thread(target=self._tx_worker, daemon=True)
+            # Each worker is bound to this handle and exits once it is replaced,
+            # so a straggler from a previous open can never read from or write
+            # to the next one.
+            self.rx_thread = threading.Thread(target=self._rx_worker, args=(conn,), daemon=True)
+            self.tx_thread = threading.Thread(target=self._tx_worker, args=(conn,), daemon=True)
             self.rx_thread.start()
             self.tx_thread.start()
             logger.info("KISS modem connected to %s at %s baud", self.port, self.baudrate)
 
             if not self._wait_for_modem_ready():
-                logger.warning("KISS modem did not become ready after reconnect")
+                self._close_serial_connection()
+                logger.debug("KISS modem did not become ready on %s", self.port)
                 return False
 
             # Postcondition: this function's whole job is a live link, and the
@@ -586,6 +673,7 @@ class KissModemWrapper(LoRaRadio):
             self._open_failure_count = 0
             return True
         except Exception as e:
+            self._close_serial_connection()
             self._note_open_failure(e)
             self.is_connected = False
             return False
@@ -599,10 +687,9 @@ class KissModemWrapper(LoRaRadio):
         """Return (vid, pid, serial_number) for *device*, or None if unavailable.
 
         Matches on the resolved path, not the configured string: a port is often
-        given as an alias (/dev/serial/by-id/..., or a udev-named /dev/openhop-modem
-        -- the constructor already treats the former specially) which never appears
-        verbatim in comports(), and a literal comparison would leave exactly those
-        setups with no identity to recover by.
+        given as an alias (/dev/serial/by-id/..., or a udev-named /dev/openhop-modem)
+        which never appears verbatim in comports(), and a literal comparison would
+        leave exactly those setups with no identity to recover by.
         """
         target = os.path.realpath(device)
         try:
@@ -733,12 +820,14 @@ class KissModemWrapper(LoRaRadio):
                 "Post-connect settle delay %.2fs before SetHardware handshake",
                 self._post_connect_settle_s,
             )
-            time.sleep(self._post_connect_settle_s)
+            if self.stop_event.wait(self._post_connect_settle_s):
+                return False
 
         # Auto-configure if requested
         if self.auto_configure and self.radio_config:
             if not self._configure_radio_with_retries():
-                logger.warning("Auto-configuration failed after retries")
+                if self.serial_conn is not None and not self._is_stopping():
+                    logger.warning("Auto-configuration failed after retries")
                 return False
 
         # Query modem info
@@ -755,17 +844,97 @@ class KissModemWrapper(LoRaRadio):
             self.set_kiss_txtail(self.radio_config["kiss_txtail_ms"])
         if "kiss_full_duplex" in self.radio_config:
             self.set_kiss_full_duplex(bool(self.radio_config["kiss_full_duplex"]))
-        return True
+        self._apply_optional_hardware_config()
+        return self.serial_conn is not None and not self._is_stopping()
+
+    def _apply_optional_hardware_config(self) -> None:
+        """Push configured AGC/FEM settings to the modem.
+
+        Only keys present in radio_config are sent. A setting the modem cannot apply
+        is logged, never fatal: front-end tuning must not take a working link down.
+        """
+        cfg = self.radio_config
+        agc = cfg.get("agc_reset_interval_seconds")
+        if agc is not None:
+            if not self.supports_agc_reset_control():
+                logger.warning(
+                    "Configured AGC reset interval (%ss) cannot be applied: "
+                    "modem firmware does not support it",
+                    agc,
+                )
+            else:
+                try:
+                    effective = self.set_agc_reset_interval(int(agc))
+                except (TypeError, ValueError) as e:
+                    logger.warning("Invalid agc_reset_interval_seconds %r: %s", agc, e)
+                else:
+                    if effective is None:
+                        logger.warning("Failed to apply AGC reset interval %ss", agc)
+                    else:
+                        logger.info("Modem AGC reset interval set to %ds", effective)
+
+        rx_gain = cfg.get("fem_rx_gain")
+        tx_gain = cfg.get("fem_tx_gain")
+        # SetFemState is all-or-nothing, so drop unsupported bits rather than letting
+        # one of them block the other.
+        if rx_gain is not None and not self.supports_fem_rx_gain():
+            logger.warning(
+                "Configured FEM RX gain cannot be applied: modem reports feature unsupported"
+            )
+            rx_gain = None
+        if tx_gain is not None and not self.supports_fem_tx_gain():
+            logger.warning(
+                "Configured FEM TX gain cannot be applied: modem reports feature unsupported"
+            )
+            tx_gain = None
+        if rx_gain is not None or tx_gain is not None:
+            state = self.set_fem_state(rx_gain=rx_gain, tx_gain=tx_gain)
+            if state is None:
+                logger.warning("Failed to apply FEM state (rx=%s, tx=%s)", rx_gain, tx_gain)
+            else:
+                logger.info(
+                    "Modem FEM state: rx_gain=%s tx_gain=%s",
+                    state["rx_gain"],
+                    state["tx_gain"],
+                )
+
+        boosted = cfg.get("rx_boosted_gain")
+        if boosted is not None:
+            if not self.supports_rx_boosted_gain():
+                logger.warning(
+                    "Configured RX boosted gain cannot be applied: "
+                    "modem reports feature unsupported"
+                )
+            elif self.set_rx_boosted_gain(bool(boosted)) != bool(boosted):
+                logger.warning("Failed to apply RX boosted gain %s", bool(boosted))
+            else:
+                logger.info("Modem RX boosted gain set to %s", bool(boosted))
 
     def _close_serial_connection(self) -> None:
-        """Close serial handle without waiting for worker threads."""
+        """Detach and close the serial handle without waiting for worker threads.
+
+        Detaching comes first: workers treat an error on a handle that is no
+        longer self.serial_conn as teardown rather than a fresh link failure.
+        Cancelling pending I/O then wakes a reader parked in select() so it
+        returns cleanly instead of racing close() into pyserial's fd=None
+        ("'NoneType' object cannot be interpreted as an integer").
+        """
         conn = self.serial_conn
         self.serial_conn = None
-        if conn and conn.is_open:
+        if conn is None:
+            return
+        for name in ("cancel_read", "cancel_write"):
             try:
+                cancel = getattr(conn, name, None)
+                if callable(cancel):
+                    cancel()
+            except Exception as e:
+                logger.debug("Serial %s failed during close: %s", name, e)
+        try:
+            if getattr(conn, "is_open", False):
                 conn.close()
-            except Exception:
-                pass
+        except Exception as e:
+            logger.debug("Error closing serial port: %s", e)
 
     def _is_stopping(self) -> bool:
         """True when the workers are meant to be winding down."""
@@ -782,13 +951,7 @@ class KissModemWrapper(LoRaRadio):
         generation started on the new one. Two RX threads then shared a single
         KISS decoder buffer.
         """
-        conn = self.serial_conn
-        if conn is not None:
-            try:
-                if getattr(conn, "is_open", False):
-                    conn.close()
-            except Exception as e:
-                logger.debug("Closing serial port while stopping workers: %s", e)
+        self._close_serial_connection()
         current = threading.current_thread()
         for label, thread in (("RX", self.rx_thread), ("TX", self.tx_thread)):
             if thread and thread.is_alive() and thread is not current:
@@ -824,8 +987,14 @@ class KissModemWrapper(LoRaRadio):
         if not self.serial_conn:
             return False
 
+        with self._response_lock:
+            self._stale_state_replies.clear()
+            self._stale_state_drained.set()
+            self._response_queue.clear()
+
         if self.post_open_delay_ms > 0:
-            threading.Event().wait(self.post_open_delay_ms / 1000.0)
+            if self.stop_event.wait(self.post_open_delay_ms / 1000.0):
+                return False
 
         try:
             self.serial_conn.reset_input_buffer()
@@ -841,28 +1010,28 @@ class KissModemWrapper(LoRaRadio):
             except Exception as e:
                 logger.debug("USB DTR toggle skipped/failed: %s", e)
 
-        try:
-            self.serial_conn.write(bytes([KISS_FEND]))
-            self.serial_conn.flush()
-        except Exception as e:
-            logger.debug("KISS parser resync write failed: %s", e)
+        if not self._write_frame(bytes([KISS_FEND])):
+            return False
 
         backoff_seconds = [0.5, 1.0, 2.0, 2.0, 2.0]
         deadline = time.monotonic() + self.startup_retry_budget_sec
 
         for attempt in range(self.connect_retries):
-            if self._shutting_down:
+            if self._is_stopping() or self.serial_conn is None:
                 return False
             resp = self._send_command(CMD_PING, timeout=1.0)
             if resp and resp[0] == RESP_PONG:
                 logger.debug("KISS modem responded to ping on attempt %d", attempt + 1)
                 return True
+            if self.serial_conn is None or self._is_stopping():
+                return False
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             delay = min(backoff_seconds[min(attempt, len(backoff_seconds) - 1)], remaining)
-            threading.Event().wait(delay)
+            if self.stop_event.wait(delay):
+                return False
 
         return False
 
@@ -871,15 +1040,18 @@ class KissModemWrapper(LoRaRadio):
         deadline = time.monotonic() + self.startup_retry_budget_sec
         backoff_seconds = [0.5, 1.0, 2.0, 2.0, 2.0]
         for attempt in range(self.connect_retries):
-            if self._shutting_down:
+            if self._is_stopping() or self.serial_conn is None:
                 return False
             if self.configure_radio():
                 return True
+            if self.serial_conn is None or self._is_stopping():
+                return False
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             delay = min(backoff_seconds[min(attempt, len(backoff_seconds) - 1)], remaining)
-            threading.Event().wait(delay)
+            if self.stop_event.wait(delay):
+                return False
         return False
 
     def _write_frame(self, frame: bytes) -> bool:
@@ -895,31 +1067,45 @@ class KissModemWrapper(LoRaRadio):
             True if all bytes written, False on error or incomplete write.
         """
         with self._serial_write_lock:
-            if not self.serial_conn or not self.serial_conn.is_open:
+            conn = self.serial_conn
+            if self._is_stopping():
+                return False
+            if not conn or not conn.is_open:
                 self._mark_serial_failure("Serial connection closed during write")
                 return False
-            offset = 0
-            while offset < len(frame):
-                try:
-                    n = self.serial_conn.write(frame[offset:])
-                    if n is None or n <= 0:
-                        logger.error("Serial write returned %s", n)
-                        self._mark_serial_failure(f"Serial write returned {n}")
+            deadline = time.monotonic() + SERIAL_WRITE_TIMEOUT_S
+            try:
+                offset = 0
+                while offset < len(frame):
+                    if self._is_stopping() or not self._owns_connection(conn):
                         return False
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise serial.SerialTimeoutException("Serial write budget exhausted")
+                    conn.write_timeout = remaining
+                    n = conn.write(frame[offset:])
+                    if n is None or n <= 0:
+                        raise serial.SerialTimeoutException(f"Serial write returned {n}")
                     offset += n
-                except Exception as e:
+                # flush() uses tcdrain(), which ignores pyserial's write timeout.
+                # Ordered writes plus modem replies provide completion without it.
+                return self._owns_connection(conn) and not self._is_stopping()
+            except serial.SerialTimeoutException:
+                if self._owns_connection(conn) and not self._is_stopping():
+                    reason = (
+                        f"Serial write timed out on {self.port}: modem is not reading "
+                        "(firmware may not be running or may be boot-looping)"
+                    )
+                    logger.warning(reason)
+                    self._mark_serial_failure(reason, log_warning=False)
+                return False
+            except Exception as e:
+                if self._owns_connection(conn) and not self._is_stopping():
                     logger.error("Serial write error: %s", e)
                     self._mark_serial_failure(f"Serial write failed: {e}")
-                    return False
-            try:
-                self.serial_conn.flush()
-            except Exception as e:
-                logger.error("Serial flush error: %s", e)
-                self._mark_serial_failure(f"Serial flush failed: {e}")
                 return False
-            return True
 
-    def _mark_serial_failure(self, reason: str) -> None:
+    def _mark_serial_failure(self, reason: str, *, log_warning: bool = True) -> None:
         """Transition to degraded mode and trigger reconnect loop once."""
         if self.stop_event.is_set():
             return
@@ -927,9 +1113,10 @@ class KissModemWrapper(LoRaRadio):
         now = time.time()
         with self._failure_log_lock:
             should_log = (now - self._last_failure_log_ts) >= self._failure_log_interval_s
-            if should_log:
+            if should_log or not log_warning:
                 self._last_failure_log_ts = now
-                logger.warning("Marking KISS serial link degraded: %s", reason)
+                if log_warning:
+                    logger.warning("Marking KISS serial link degraded: %s", reason)
 
         # Do not wait for the connection lock here. A failed SetHardware write can
         # hold _command_lock (or _serial_write_lock), while the reconnect worker
@@ -950,6 +1137,7 @@ class KissModemWrapper(LoRaRadio):
         # Wake any in-flight DATA sender so it fails fast instead of waiting out the
         # full TX_DONE timeout on a link that is already gone (cleanup() does the same).
         self._tx_done_event.set()
+        self._response_event.set()
 
         self._start_reconnect_worker()
 
@@ -989,7 +1177,8 @@ class KissModemWrapper(LoRaRadio):
             )
             jitter = random.uniform(0.0, min(0.25, delay * 0.2))
             if attempts > 1:
-                time.sleep(delay + jitter)
+                if self.stop_event.wait(delay + jitter):
+                    break
 
             with self._connection_lock:
                 if self.stop_event.is_set():
@@ -1047,7 +1236,7 @@ class KissModemWrapper(LoRaRadio):
         if self._write_frame(frame):
             logger.debug("KISS TXDELAY set to %dms (value %d)", value * 10, value)
         else:
-            logger.warning("Failed to set KISS TXDELAY")
+            logger.debug("Failed to set KISS TXDELAY")
 
     def set_kiss_persistence(self, value: int) -> bool:
         """
@@ -1138,8 +1327,198 @@ class KissModemWrapper(LoRaRadio):
             return resp[1][0] != 0x00
         return None
 
+    def get_hardware_capabilities(self, refresh: bool = False) -> int:
+        """Return the modem's GetCapabilities feature bits (HW_CAP_*).
+
+        Cached from the connect handshake; ``refresh`` re-probes. Firmware that
+        predates the command answers UNKNOWN_CMD and reports 0. A probe that gets no
+        answer also reports 0 but leaves the cache unset so a later call retries.
+        """
+        if self.modem_capabilities is not None and not refresh:
+            return self.modem_capabilities
+        resp = self._send_command(HW_CMD_GET_CAPABILITIES)
+        if resp and resp[0] == HW_RESP_CAPABILITIES and len(resp[1]) >= 4:
+            self.modem_capabilities = struct.unpack("<I", resp[1][:4])[0]
+        elif resp and resp[0] == HW_RESP_ERROR:
+            self.modem_capabilities = 0
+        else:
+            return 0
+        return self.modem_capabilities
+
+    def supports_agc_reset_control(self) -> bool:
+        return bool(self.get_hardware_capabilities() & HW_CAP_AGC_RESET)
+
+    def supports_fem_rx_gain(self) -> bool:
+        return bool(self.get_hardware_capabilities() & HW_CAP_FEM_RX_GAIN)
+
+    def supports_fem_tx_gain(self) -> bool:
+        return bool(self.get_hardware_capabilities() & HW_CAP_FEM_TX_GAIN)
+
+    @staticmethod
+    def effective_agc_reset_interval(seconds: int) -> Optional[int]:
+        """The interval KISS firmware will run, or None if it will reject it.
+
+        Firmware rounds down to a multiple of 4, so 1-3 disable the reset.
+        """
+        if isinstance(seconds, bool):
+            return None
+        try:
+            value = int(seconds)
+        except (TypeError, ValueError):
+            return None
+        if not 0 <= value <= AGC_RESET_INTERVAL_MAX_SEC:
+            return None
+        return value - (value % AGC_RESET_INTERVAL_STEP_SEC)
+
+    def set_agc_reset_interval(self, seconds: int) -> Optional[int]:
+        """Set the modem's periodic AGC reset interval.
+
+        Args:
+            seconds: 0-1020; 0 disables. The modem rounds down to a multiple of 4,
+                so 1-3 also disable.
+
+        Returns:
+            The effective interval the modem is now running, or None on failure.
+            On success it is remembered so a reconnect restores it.
+
+        Raises:
+            ValueError: seconds outside 0-1020.
+        """
+        seconds = int(seconds)
+        if not 0 <= seconds <= AGC_RESET_INTERVAL_MAX_SEC:
+            raise ValueError(f"AGC reset interval must be 0-{AGC_RESET_INTERVAL_MAX_SEC} seconds")
+        resp = self._send_command(HW_CMD_SET_AGC_RESET_INTERVAL, struct.pack("<H", seconds))
+        if resp and resp[0] == HW_RESP_AGC_RESET_INTERVAL and len(resp[1]) >= 2:
+            effective = struct.unpack("<H", resp[1][:2])[0]
+            self.radio_config["agc_reset_interval_seconds"] = effective
+            self.applied_hardware_config["agc_reset_interval_seconds"] = effective
+            return effective
+        return None
+
+    def get_agc_reset_interval(self) -> Optional[int]:
+        """Return the modem's effective AGC reset interval in seconds (0 = disabled)."""
+        resp = self._send_command(HW_CMD_GET_AGC_RESET_INTERVAL)
+        if resp and resp[0] == HW_RESP_AGC_RESET_INTERVAL and len(resp[1]) >= 2:
+            interval = struct.unpack("<H", resp[1][:2])[0]
+            self.applied_hardware_config["agc_reset_interval_seconds"] = interval
+            return interval
+        return None
+
+    def _record_fem_state(self, payload: bytes) -> Dict[str, Optional[bool]]:
+        state = self._decode_fem_state(payload)
+        for key, value in state.items():
+            if value is not None:
+                self.applied_hardware_config[f"fem_{key}"] = value
+        return state
+
+    @staticmethod
+    def _decode_fem_state(payload: bytes) -> Dict[str, Optional[bool]]:
+        cap_mask, value_mask = payload[0], payload[1]
+
+        def bit(mask: int) -> Optional[bool]:
+            return bool(value_mask & mask) if cap_mask & mask else None
+
+        return {"rx_gain": bit(HW_FEM_RX_GAIN), "tx_gain": bit(HW_FEM_TX_GAIN)}
+
+    def get_fem_state(self) -> Optional[Dict[str, Optional[bool]]]:
+        """Return the board's external FEM gain state.
+
+        Returns:
+            ``{"rx_gain": ..., "tx_gain": ...}`` where each value is True/False, or
+            None when this board cannot control it. None overall on failure or on
+            firmware without FEM support.
+        """
+        resp = self._send_command(HW_CMD_GET_FEM_STATE)
+        if resp and resp[0] == HW_RESP_FEM_STATE and len(resp[1]) >= 2:
+            return self._record_fem_state(resp[1])
+        return None
+
+    def set_fem_state(
+        self, rx_gain: Optional[bool] = None, tx_gain: Optional[bool] = None
+    ) -> Optional[Dict[str, Optional[bool]]]:
+        """Change external FEM gain; None leaves that control untouched.
+
+        The modem applies the request all-or-nothing and replies UNSUPPORTED if any
+        requested control is not available on this board. A request that arrives
+        mid-transmit is applied (and answered) when the packet ends.
+
+        Returns:
+            The state the modem reported (as get_fem_state), or None on failure.
+            Requested values the reply confirms are remembered so a reconnect
+            restores them; callers should check the state, not just non-None.
+        """
+        apply_mask = 0
+        value_mask = 0
+        for enabled, mask in ((rx_gain, HW_FEM_RX_GAIN), (tx_gain, HW_FEM_TX_GAIN)):
+            if enabled is not None:
+                apply_mask |= mask
+                if enabled:
+                    value_mask |= mask
+        if not apply_mask:
+            return self.get_fem_state()
+        # Allow for the reply being held until an in-flight transmit finishes.
+        resp = self._send_command(
+            HW_CMD_SET_FEM_STATE, bytes([apply_mask, value_mask]), timeout=2 * RESPONSE_TIMEOUT
+        )
+        if not (resp and resp[0] == HW_RESP_FEM_STATE and len(resp[1]) >= 2):
+            return None
+        # Trust the reported state, not the request: without a request id the reply
+        # could still belong to an earlier request that timed out mid-TX.
+        state = self._record_fem_state(resp[1])
+        for key, requested in (("rx_gain", rx_gain), ("tx_gain", tx_gain)):
+            if requested is not None and state[key] == bool(requested):
+                self.radio_config[f"fem_{key}"] = bool(requested)
+        return state
+
+    def set_fem_rx_gain(self, enabled: bool) -> bool:
+        """Enable/disable the external LNA. False if unsupported or on failure."""
+        state = self.set_fem_state(rx_gain=enabled)
+        return state is not None and state["rx_gain"] == bool(enabled)
+
+    def set_fem_tx_gain(self, enabled: bool) -> bool:
+        """Enable/disable external PA high gain. False if unsupported or on failure."""
+        state = self.set_fem_state(tx_gain=enabled)
+        return state is not None and state["tx_gain"] == bool(enabled)
+
+    def supports_rx_boosted_gain(self) -> bool:
+        return bool(self.get_hardware_capabilities() & HW_CAP_RX_BOOSTED_GAIN)
+
+    def get_rx_boosted_gain(self) -> Optional[bool]:
+        """Return whether the radio chip's boosted RX gain is on; None on failure/unsupported."""
+        resp = self._send_command(HW_CMD_GET_RX_BOOSTED_GAIN)
+        if resp and resp[0] == HW_RESP_RX_BOOSTED_GAIN and len(resp[1]) >= 1:
+            enabled = resp[1][0] != 0x00
+            self.applied_hardware_config["rx_boosted_gain"] = enabled
+            return enabled
+        return None
+
+    def set_rx_boosted_gain(self, enabled: bool) -> Optional[bool]:
+        """Set the radio chip's boosted RX gain (MeshCore ``radio.rxgain``).
+
+        The modem refuses while a packet is on air or host output is backed up, and
+        says so with TxBusy -- which never reaches the command path (see
+        HW_ERR_TX_BUSY) -- so a refused request shows up as a timeout. A reply comes
+        back at once otherwise, so use a short wait and try once more.
+
+        Returns:
+            The state the radio reports after the request, or None on failure. The
+            requested value is remembered for reconnects only if the radio confirms it.
+        """
+        payload = bytes([0x01 if enabled else 0x00])
+        for _ in range(2):
+            resp = self._send_command(HW_CMD_SET_RX_BOOSTED_GAIN, payload, timeout=2.0)
+            if resp and resp[0] == HW_RESP_ERROR:
+                return None
+            if resp and resp[0] == HW_RESP_RX_BOOSTED_GAIN and len(resp[1]) >= 1:
+                state = resp[1][0] != 0x00
+                self.applied_hardware_config["rx_boosted_gain"] = state
+                if state == bool(enabled):
+                    self.radio_config["rx_boosted_gain"] = bool(enabled)
+                return state
+        return None
+
     def _query_modem_info(self):
-        """Query modem version and identity"""
+        """Query modem version, identity, device name and capabilities"""
         try:
             # Get version
             version_resp = self._send_command(CMD_GET_VERSION)
@@ -1159,6 +1538,19 @@ class KissModemWrapper(LoRaRadio):
             device_name = self.get_device_name()
             if device_name:
                 logger.info(f"Modem device: {device_name}")
+
+            # Soft probe: pre-v2 firmware answers UNKNOWN_CMD, which reads as 0. Drop the
+            # cached value first; the modem may have been reflashed while disconnected.
+            self.modem_capabilities = None
+            self.applied_hardware_config = {}
+            caps = self.get_hardware_capabilities()
+            logger.info(f"Modem capabilities: 0x{caps:08X}")
+
+            # Baseline the error counter for this link, so errors the modem counted
+            # before openHop connected (or while it was unplugged) are not reported
+            # as new ones.
+            self._modem_errors_seen = None
+            self.get_modem_stats()
 
         except Exception as e:
             logger.warning(f"Failed to query modem info: {e}")
@@ -1391,10 +1783,20 @@ class KissModemWrapper(LoRaRadio):
             # frame may well have gone out -- but only 0x01 confirms a clean send, and
             # nothing else here can tell the two apart.
             reason = "modem reported TX_DONE status=0x00"
+            logger.warning("DATA send failed: %s", reason)
         else:
             reason = "transmit aborted (link lost or shutting down)"
-        logger.warning("DATA send failed: %s", reason)
+            logger.debug("DATA send failed: %s", reason)
         return self._verdict(reason)
+
+    def _discard_stale_state_reply(self, sub_cmd: int) -> bool:
+        """Caller holds _response_lock. Either terminal reply drains the exchange."""
+        if sub_cmd not in self._stale_state_replies:
+            return False
+        self._stale_state_replies.clear()
+        self._stale_state_drained.set()
+        logger.debug("Discarding late SetHardware reply 0x%02X", sub_cmd)
+        return True
 
     def _send_command(
         self, sub_cmd: int, data: bytes = b"", timeout: float = RESPONSE_TIMEOUT
@@ -1426,6 +1828,13 @@ class KissModemWrapper(LoRaRadio):
             return None
 
         with self._command_lock:
+            deadline = time.monotonic() + timeout
+            while not self._stale_state_drained.is_set():
+                remaining = deadline - time.monotonic()
+                if self._shutting_down or remaining <= 0:
+                    logger.warning("Previous SetHardware reply still pending; command not sent")
+                    return None
+                self._stale_state_drained.wait(min(0.1, remaining))
             expected = sub_cmd | 0x80
             acceptable: set[int] = {expected, HW_RESP_ERROR}
             if sub_cmd in self._SETHW_ALLOW_OK_FOR:
@@ -1436,6 +1845,17 @@ class KissModemWrapper(LoRaRadio):
 
             # Check queued responses first (late/out-of-order arrivals).
             with self._response_lock:
+                if sub_cmd in self._SETHW_FRESH_REPLY_ONLY and self._response_queue:
+                    stale = [r for r in self._response_queue if r[0] in acceptable]
+                    if stale:
+                        logger.debug(
+                            "Discarding %d stale reply(s) before sub_cmd 0x%02X",
+                            len(stale),
+                            sub_cmd,
+                        )
+                        kept = [r for r in self._response_queue if r[0] not in acceptable]
+                        self._response_queue.clear()
+                        self._response_queue.extend(kept)
                 if self._response_queue:
                     n = len(self._response_queue)
                     matched: Optional[tuple[int, bytes]] = None
@@ -1453,16 +1873,17 @@ class KissModemWrapper(LoRaRadio):
                 self._expected_response_subcmds = acceptable
                 self._active_request_subcmd = sub_cmd
 
+            sent = False
             try:
                 # SetHardware frame: type 0x06, payload = sub_cmd (1 byte) + data
                 kiss_frame = self._encode_kiss_frame(KISS_CMD_SETHARDWARE, bytes([sub_cmd]) + data)
 
                 if not self._write_frame(kiss_frame):
-                    logger.warning("SetHardware frame write failed")
+                    logger.debug("SetHardware frame write failed")
                     return None
+                sent = True
 
                 # Wait for response with shutdown-aware polling.
-                deadline = time.monotonic() + timeout
                 while not self._shutting_down:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -1478,6 +1899,14 @@ class KissModemWrapper(LoRaRadio):
                 return None
             finally:
                 with self._response_lock:
+                    if (
+                        sent
+                        and sub_cmd in self._SETHW_FRESH_REPLY_ONLY
+                        and self._pending_response is None
+                        and not self._shutting_down
+                    ):
+                        self._stale_state_replies = acceptable.copy()
+                        self._stale_state_drained.clear()
                     self._expected_response_subcmds = None
                     self._active_request_subcmd = None
 
@@ -1624,8 +2053,28 @@ class KissModemWrapper(LoRaRadio):
         resp = self._send_command(CMD_GET_STATS, timeout=t)
         if resp and resp[0] == RESP_STATS and len(resp[1]) >= 12:
             rx, tx, errors = struct.unpack("<III", resp[1][:12])
+            self._account_modem_errors(errors)
             return {"rx": rx, "tx": tx, "errors": errors}
         return None
+
+    def _account_modem_errors(self, errors: int) -> None:
+        """Fold the modem's cumulative error counter into crc_error_count."""
+        seen = self._modem_errors_seen
+        self._modem_errors_seen = errors
+        if seen is None:
+            return  # first reading on this link: a baseline, not new errors
+        # A counter that went down means the modem restarted and began again from
+        # zero, so everything it holds now is new.
+        self.crc_error_count += errors - seen if errors >= seen else errors
+
+    def refresh_crc_error_count(self, timeout: Optional[float] = None) -> Optional[int]:
+        """Poll the modem's receive-error counter; returns crc_error_count, or None.
+
+        Blocking (one SetHardware round trip); run it off the event loop.
+        """
+        if self.get_modem_stats(timeout=timeout) is None:
+            return None
+        return self.crc_error_count
 
     def get_battery(self, timeout: Optional[float] = None) -> Optional[int]:
         """Get battery voltage in millivolts.
@@ -2052,6 +2501,7 @@ class KissModemWrapper(LoRaRadio):
             "last_snr": self.stats.get("last_snr", -999.0),
             "last_signal_rssi": self.stats.get("last_rssi", -999),
             "hardware_ready": self.is_connected,
+            "crc_error_count": self.crc_error_count,
         }
         return status
 
@@ -2388,6 +2838,8 @@ class KissModemWrapper(LoRaRadio):
                     self._tx_busy_seen = True
                 else:
                     with self._response_lock:
+                        if self._discard_stale_state_reply(sub_cmd):
+                            return
                         expected = self._expected_response_subcmds
                         if expected is not None and sub_cmd in expected:
                             self._pending_response = (sub_cmd, payload)
@@ -2404,6 +2856,8 @@ class KissModemWrapper(LoRaRadio):
             else:
                 # Other response sub-commands (Identity, Radio, OK, etc.)
                 with self._response_lock:
+                    if self._discard_stale_state_reply(sub_cmd):
+                        return
                     expected = self._expected_response_subcmds
                     if expected is not None and sub_cmd in expected:
                         self._pending_response = (sub_cmd, payload)
@@ -2446,17 +2900,16 @@ class KissModemWrapper(LoRaRadio):
         with self._pending_rx_lock:
             self._pending_rx_queue.clear()
 
-    def _rx_worker(self):
-        """Background thread for receiving data"""
-        while (
-            not self.stop_event.is_set()
-            and self.serial_conn is not None
-            and self.serial_conn.is_open
-        ):
+    def _owns_connection(self, conn) -> bool:
+        """True while *conn* is still the live serial handle."""
+        return self.serial_conn is conn and getattr(conn, "is_open", False)
+
+    def _rx_worker(self, conn=None):
+        """Background thread for receiving data on one serial handle."""
+        if conn is None:
+            conn = self.serial_conn
+        while not self.stop_event.is_set() and self._owns_connection(conn):
             try:
-                conn = self.serial_conn
-                if conn is None:
-                    break
                 # Flush Data frames whose RxMeta timed out. Runs every loop, including
                 # idle wakeups (the read below caps at RX_READ_TIMEOUT_S), so a stalled
                 # head is released within roughly RX_META_WAIT_SECONDS.
@@ -2481,37 +2934,45 @@ class KissModemWrapper(LoRaRadio):
                 # and no failure marked, nothing re-armed a reconnect, and the
                 # node went permanently deaf while the log read "reconnect
                 # successful". Observed in the field, and reproduced.
-                if not self._is_stopping():
+                #
+                # Ownership of the handle, not is_connected, separates the two:
+                # an error on a handle that has since been detached or closed is
+                # the recovery path tearing it down, and reporting it again would
+                # mark the next generation degraded too.
+                if self._is_stopping() or not self._owns_connection(conn):
+                    logger.debug("RX worker exiting after its serial handle closed: %s", e)
+                else:
                     logger.error(f"RX worker error: {e}")
                     self._mark_serial_failure(f"RX worker error: {e}")
                 break
 
-    def _tx_worker(self):
-        """Background thread for sending data"""
-        while (
-            not self.stop_event.is_set()
-            and self.serial_conn is not None
-            and self.serial_conn.is_open
-        ):
+    def _tx_worker(self, conn=None):
+        """Background thread for sending data on one serial handle."""
+        if conn is None:
+            conn = self.serial_conn
+        while not self.stop_event.is_set() and self._owns_connection(conn):
             try:
                 if self.tx_buffer:
                     frame = self.tx_buffer.popleft()
-
-                    if self.serial_conn and self.serial_conn.is_open:
-                        if self._write_frame(frame):
-                            self.stats["frames_sent"] += 1
-                            self.stats["bytes_sent"] += len(frame)
-                        else:
-                            logger.warning("TX frame write failed, dropping frame")
+                    if not self._owns_connection(conn):
+                        # Handle replaced or closed while we waited: leave the
+                        # frame for the worker that owns the live one.
+                        self.tx_buffer.appendleft(frame)
+                        break
+                    if self._write_frame(frame):
+                        self.stats["frames_sent"] += 1
+                        self.stats["bytes_sent"] += len(frame)
                     else:
-                        logger.warning("Serial connection not open")
-                        self._mark_serial_failure("Serial connection not open in TX worker")
+                        logger.debug("TX frame write failed, dropping frame")
                 else:
                     threading.Event().wait(0.01)
 
             except Exception as e:
-                # See _rx_worker: gated on deliberate shutdown, not is_connected.
-                if not self._is_stopping():
+                # See _rx_worker: gated on deliberate shutdown and handle
+                # ownership, not is_connected.
+                if self._is_stopping() or not self._owns_connection(conn):
+                    logger.debug("TX worker exiting after its serial handle closed: %s", e)
+                else:
                     logger.error(f"TX worker error: {e}")
                     self._mark_serial_failure(f"TX worker error: {e}")
                 break

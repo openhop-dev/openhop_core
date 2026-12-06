@@ -7,8 +7,13 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from openhop_core.companion import CompanionBridge
-from openhop_core.companion.constants import ADV_TYPE_CHAT, AUTOADD_CHAT
-from openhop_core.companion.models import Contact, MessageEvent, QueuedMessage
+from openhop_core.companion.constants import (
+    ADV_TYPE_CHAT,
+    AUTOADD_CHAT,
+    AUTOADD_OVERWRITE_OLDEST,
+    TXT_TYPE_CLI_DATA,
+)
+from openhop_core.companion.models import Contact, MessageEvent, QueuedMessage, SentMessageEvent
 from openhop_core.companion.timing import estimate_airtime_ms
 from openhop_core.node.events import MeshEvents
 from openhop_core.protocol import CryptoUtils, Identity, LocalIdentity, Packet, PacketBuilder
@@ -422,6 +427,75 @@ class TestCompanionBridgeSendAndShare:
         pkt, _ = injector.calls[0]
         assert (pkt.header >> 2) & 0x0F == PAYLOAD_TYPE_TXT_MSG
         assert injector.expected_crcs[0] == result.expected_ack
+
+    async def test_sent_texts_are_announced_before_injection_with_wire_timestamps(self):
+        sent, injected = [], []
+
+        async def injector(pkt: Packet, **_kwargs) -> bool:
+            injected.append((pkt, len(sent)))
+            return True
+
+        identity = LocalIdentity()
+        bridge = CompanionBridge(identity, injector)
+        contact = _make_peer_contact("Alice")
+        bridge.contacts.add(contact)
+        assert bridge.set_channel(0, "Public", b"\x11" * 16)
+        bridge.on_message_sent(sent.append)
+
+        result = await bridge.send_text_message(contact.public_key, "Hello")
+        assert await bridge.send_channel_message(0, "hi")
+        await bridge.send_text_message(contact.public_key, "ver", txt_type=TXT_TYPE_CLI_DATA)
+
+        # Announced ahead of each injection; the CLI command, with no ACK, is not.
+        assert [announced for _, announced in injected] == [1, 2, 2]
+        dm_key = Identity(contact.public_key).calc_shared_secret(identity.get_private_key())
+        dm = CryptoUtils.mac_then_decrypt(dm_key[:16], dm_key, bytes(injected[0][0].payload)[2:])
+        grp_key = b"\x11" * 16 + b"\x00" * 16
+        grp = CryptoUtils.mac_then_decrypt(grp_key[:16], grp_key, bytes(injected[1][0].payload)[1:])
+        assert sent == [
+            SentMessageEvent(
+                "Hello",
+                int.from_bytes(dm[:4], "little"),
+                recipient_key=contact.public_key,
+                expected_ack=result.expected_ack,
+                packet_hash=injected[0][0].calculate_packet_hash(),
+            ),
+            SentMessageEvent(
+                "hi",
+                int.from_bytes(grp[:4], "little"),
+                channel_idx=0,
+                packet_hash=injected[1][0].calculate_packet_hash(),
+            ),
+        ]
+
+    async def test_send_results_carry_the_sent_packets_hash(self):
+        injector = MockPacketInjector()
+        bridge = CompanionBridge(LocalIdentity(), injector)
+        contact = _make_peer_contact("Alice")
+        bridge.contacts.add(contact)
+        assert bridge.set_channel(0, "Public", b"\x11" * 16)
+
+        dm = await bridge.send_text_message(contact.public_key, "Hello")
+        grp = await bridge.send_channel_message(0, "hi")
+        missing = await bridge.send_channel_message(7, "hi")
+
+        assert dm.packet_hash == injector.calls[0][0].calculate_packet_hash()
+        assert grp.packet_hash == injector.calls[1][0].calculate_packet_hash()
+        assert grp.success is True and grp.is_flood is True and bool(grp) is True
+        assert missing.success is False and bool(missing) is False
+        assert missing.packet_hash is None
+
+    async def test_channel_message_uses_its_own_slot_when_names_repeat(self):
+        injector = MockPacketInjector()
+        bridge = CompanionBridge(LocalIdentity(), injector)
+        assert bridge.set_channel(0, "Ops", b"\x11" * 16)
+        assert bridge.set_channel(1, "Ops", b"\x22" * 16)
+
+        assert await bridge.send_channel_message(1, "hi")
+
+        pkt, _ = injector.calls[0]
+        key = b"\x22" * 16 + b"\x00" * 16
+        assert CryptoUtils.mac_then_decrypt(key[:16], key, bytes(pkt.payload)[1:])
 
     async def test_peer_with_matching_display_name_is_queued(self):
         """Group traffic has no sender identity, so a matching name is still inbound."""
@@ -863,6 +937,167 @@ class TestCompanionBridgeNodeDiscoveredAdvertPipeline:
             "snr": 0.0,
             "rssi": 0,
         }
+
+    async def _full_overwrite_bridge(self, first_peer):
+        """One-slot bridge with overwrite-oldest, already holding *first_peer*."""
+        bridge = CompanionBridge(LocalIdentity(), MockPacketInjector(), max_contacts=1)
+        bridge.prefs.autoadd_config = AUTOADD_OVERWRITE_OLDEST
+        await bridge._handle_mesh_event(
+            MeshEvents.NODE_DISCOVERED,
+            self._advert_event(first_peer, name="A", advert_timestamp=1000),
+        )
+        return bridge
+
+    async def test_concurrent_node_discovered_events_are_serialized_through_callbacks(self):
+        """A second advert must not touch the contact store while the first advert's
+        callbacks are still running (hosts persist contact_deleted/advert_received)."""
+        a, b, c = LocalIdentity(), LocalIdentity(), LocalIdentity()
+        bridge = await self._full_overwrite_bridge(a)
+
+        first_delete_started = asyncio.Event()
+        release_first_delete = asyncio.Event()
+        callback_order = []
+
+        async def on_deleted(pubkey):
+            callback_order.append(("deleted", pubkey))
+            if pubkey == a.get_public_key():
+                first_delete_started.set()
+                await release_first_delete.wait()
+
+        async def on_advert(contact):
+            callback_order.append(("advert", contact.public_key))
+
+        async def on_discovered(contact):
+            callback_order.append(("discovered", contact.public_key))
+
+        bridge.on_contact_deleted(on_deleted)
+        bridge.on_advert_received(on_advert)
+        bridge.on_node_discovered(on_discovered)
+
+        task_b = asyncio.create_task(
+            bridge._handle_mesh_event(
+                MeshEvents.NODE_DISCOVERED,
+                self._advert_event(b, name="B", advert_timestamp=2000),
+            )
+        )
+        await asyncio.wait_for(first_delete_started.wait(), timeout=1.0)
+        task_c = asyncio.create_task(
+            bridge._handle_mesh_event(
+                MeshEvents.NODE_DISCOVERED,
+                self._advert_event(c, name="C", advert_timestamp=3000),
+            )
+        )
+        # Give C a chance to run; it must be parked on the advert lock.
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        assert bridge.contacts.get_by_key(b.get_public_key()) is not None
+        assert bridge.contacts.get_by_key(c.get_public_key()) is None
+        assert not task_c.done()
+
+        release_first_delete.set()
+        await asyncio.wait_for(asyncio.gather(task_b, task_c), timeout=1.0)
+
+        contacts = bridge.get_contacts()
+        assert [ct.public_key for ct in contacts] == [c.get_public_key()]
+        assert callback_order == [
+            ("deleted", a.get_public_key()),
+            ("advert", b.get_public_key()),
+            ("discovered", b.get_public_key()),
+            ("deleted", b.get_public_key()),
+            ("advert", c.get_public_key()),
+            ("discovered", c.get_public_key()),
+        ]
+
+    async def test_publish_sync_node_discovered_events_are_serialized(self):
+        """Same interleaving driven through EventService.publish_sync(), which schedules
+        each event as its own task (the path that exposed the race)."""
+        a, b, c = LocalIdentity(), LocalIdentity(), LocalIdentity()
+        bridge = await self._full_overwrite_bridge(a)
+
+        first_delete_started = asyncio.Event()
+        release_first_delete = asyncio.Event()
+        c_discovered = asyncio.Event()
+        callback_order = []
+
+        async def on_deleted(pubkey):
+            callback_order.append(("deleted", pubkey))
+            if pubkey == a.get_public_key():
+                first_delete_started.set()
+                await release_first_delete.wait()
+
+        def on_advert(contact):
+            callback_order.append(("advert", contact.public_key))
+
+        def on_discovered(contact):
+            callback_order.append(("discovered", contact.public_key))
+            if contact.public_key == c.get_public_key():
+                c_discovered.set()
+
+        bridge.on_contact_deleted(on_deleted)
+        bridge.on_advert_received(on_advert)
+        bridge.on_node_discovered(on_discovered)
+
+        bridge._event_service.publish_sync(
+            MeshEvents.NODE_DISCOVERED,
+            self._advert_event(b, name="B", advert_timestamp=2000),
+        )
+        await asyncio.wait_for(first_delete_started.wait(), timeout=1.0)
+        bridge._event_service.publish_sync(
+            MeshEvents.NODE_DISCOVERED,
+            self._advert_event(c, name="C", advert_timestamp=3000),
+        )
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert bridge.contacts.get_by_key(c.get_public_key()) is None
+
+        release_first_delete.set()
+        await asyncio.wait_for(c_discovered.wait(), timeout=1.0)
+
+        assert [ct.public_key for ct in bridge.get_contacts()] == [c.get_public_key()]
+        assert callback_order == [
+            ("deleted", a.get_public_key()),
+            ("advert", b.get_public_key()),
+            ("discovered", b.get_public_key()),
+            ("deleted", b.get_public_key()),
+            ("advert", c.get_public_key()),
+            ("discovered", c.get_public_key()),
+        ]
+
+    async def test_node_discovered_lock_is_per_companion(self):
+        """A companion blocked in an advert callback must not stall another companion."""
+        a = LocalIdentity()
+        blocked = await self._full_overwrite_bridge(a)
+        other = CompanionBridge(LocalIdentity(), MockPacketInjector())
+
+        delete_started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def on_deleted(_pubkey):
+            delete_started.set()
+            await release.wait()
+
+        blocked.on_contact_deleted(on_deleted)
+        task = asyncio.create_task(
+            blocked._handle_mesh_event(
+                MeshEvents.NODE_DISCOVERED,
+                self._advert_event(LocalIdentity(), name="B", advert_timestamp=2000),
+            )
+        )
+        try:
+            await asyncio.wait_for(delete_started.wait(), timeout=1.0)
+            peer = LocalIdentity()
+            await asyncio.wait_for(
+                other._handle_mesh_event(
+                    MeshEvents.NODE_DISCOVERED,
+                    self._advert_event(peer, name="P", advert_timestamp=1000),
+                ),
+                timeout=1.0,
+            )
+            assert other.contacts.get_by_key(peer.get_public_key()) is not None
+        finally:
+            release.set()
+            await task
 
     async def test_newer_advert_updates_existing_contact(self):
         """An advert with a strictly newer timestamp updates the stored contact."""
@@ -1471,6 +1706,39 @@ class TestCompanionBridgeDeduplication:
 # ---------------------------------------------------------------------------
 # Request retry / total-timeout cap
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "preamble, direct_timeout, flood_timeout",
+    [
+        (None, 6.673, 3.948),  # Unspecified retains the 8-symbol fallback.
+        (8, 6.673, 3.948),
+        (16, 7.066, 4.210),
+        (32, 7.852, 4.735),
+    ],
+)
+def test_response_timeout_uses_configured_preamble(preamble, direct_timeout, flood_timeout):
+    config = {"spreading_factor": 7, "bandwidth": 62500, "coding_rate": 5}
+    if preamble is not None:
+        config["preamble_length"] = preamble
+    bridge = CompanionBridge(LocalIdentity(), MockPacketInjector(), radio_config=config)
+    contact = Contact(public_key=b"\x11" * 32, out_path_len=3)
+    pkt = Packet()
+    pkt.header = ROUTE_TYPE_DIRECT
+    pkt.path = bytearray([1, 2, 3])
+    pkt.path_len = 3
+    pkt.payload = bytearray(50)
+    pkt.payload_len = 50  # 55 bytes on air: header + path length + path + payload.
+
+    assert bridge._response_timeout_s(pkt, contact) == direct_timeout
+
+    pkt.header = ROUTE_TYPE_FLOOD
+    pkt.path.clear()
+    pkt.path_len = 0
+    pkt.payload = bytearray(53)
+    pkt.payload_len = 53  # Keep the flood packet's on-air length at 55 bytes.
+
+    assert bridge._response_timeout_s(pkt, contact) == flood_timeout
 
 
 @pytest.mark.asyncio

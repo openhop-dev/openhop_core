@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import logging
 import time
@@ -23,6 +24,37 @@ from .constants import (
 from .models import NodePrefs
 
 logger = logging.getLogger("CompanionBase")
+
+FLOOD_SCOPE_KEY_SIZE = 16
+
+
+def normalize_flood_scope_key(transport_key) -> bytes:
+    """Validate an explicit per-message flood scope key and return it as bytes.
+
+    Raises ``ValueError`` for anything that is not exactly
+    ``FLOOD_SCOPE_KEY_SIZE`` non-zero bytes. Callers must invoke this *before*
+    entering any ``try``/``except Exception`` that converts failures into a
+    falsey send result, so that a malformed key is reported to the caller as an
+    argument error rather than as an ordinary transmit failure.
+
+    The all-zero key is rejected rather than treated as firmware's
+    ``TransportKey::isNull()`` (which means "send plain flood"). An explicit
+    per-message override has no reason to carry the null key, so the zeros are
+    far likelier to be an uninitialised buffer than a deliberate request; the
+    firmware-equivalent "unscoped" behaviour is reached by omitting the
+    override, or by ``set_flood_unscoped()``.
+    """
+    if transport_key is None:
+        raise ValueError("flood scope key must not be None")
+    try:
+        key = bytes(transport_key)
+    except TypeError as exc:
+        raise ValueError(f"flood scope key must be bytes-like: {exc}") from exc
+    if len(key) != FLOOD_SCOPE_KEY_SIZE:
+        raise ValueError(f"flood scope key must be {FLOOD_SCOPE_KEY_SIZE} bytes, got {len(key)}")
+    if key == ZERO_FLOOD_SCOPE_KEY:
+        raise ValueError("flood scope key must not be all zeros (MeshCore reserves the null key)")
+    return key
 
 
 class _DeviceConfigMixin:
@@ -67,6 +99,22 @@ class _DeviceConfigMixin:
         self.prefs.coding_rate = cr
         self._save_prefs()
         return True
+
+    async def set_radio_params_async(self, freq_hz: int, bw_hz: int, sf: int, cr: int) -> bool:
+        """Awaitable :meth:`set_radio_params`; a radio-owning companion
+        overrides it to wait for an in-flight TX instead of queueing."""
+        return self.set_radio_params(freq_hz, bw_hz, sf, cr)
+
+    def stage_radio_params(self, freq_hz: int, bw_hz: int, sf: int, cr: int) -> bool:
+        """Persist radio parameters without touching the radio (CLI ``set radio``).
+
+        Firmware's CLI only stores the values and answers "OK - reboot to
+        apply"; retuning live could cut off the very peer that sent the command.
+        Applying the stored values at boot is the host's job.
+        """
+        # The mixin's own prefs-only setter, bypassing any subclass override
+        # that applies the change to hardware.
+        return _DeviceConfigMixin.set_radio_params(self, freq_hz, bw_hz, sf, cr)
 
     def set_tx_power(self, power_dbm: int) -> bool:
         """Set the transmit power in dBm."""
@@ -181,6 +229,68 @@ class _DeviceConfigMixin:
         """Set path hash encoding mode (0=1-byte, 1=2-byte, 2=3-byte hashes)."""
         self.prefs.path_hash_mode = mode
         self._save_prefs()
+
+    def set_device_pin(self, pin: int) -> None:
+        """Persist the device PIN reported in DEVICE_INFO (firmware ``ble_pin``)."""
+        self.prefs.ble_pin = int(pin) & 0xFFFFFFFF
+        self._save_prefs()
+
+    def set_tz_offset(self, hours: int) -> None:
+        """Persist the local-time offset from UTC, in hours (CLI ``tz.offset``)."""
+        self.prefs.tz_offset = int(hours)
+        self._save_prefs()
+
+    def get_cad_enabled(self) -> Optional[bool]:
+        """Listen-before-talk state, or None when this companion has no radio
+        it controls (CLI ``get cad``)."""
+        return None
+
+    def set_cad_enabled(self, enabled: bool) -> bool:
+        """Set listen-before-talk (CLI ``set cad``). False when unsupported."""
+        return False
+
+    def reload_settings(self) -> None:
+        """Reload preferences and re-apply them, as a firmware reboot would.
+
+        Persisted prefs are read back; the transient flood-scope override and
+        the sticky unscoped flag are cleared, since firmware keeps those in RAM.
+        Messages, contacts and channels are untouched.
+        """
+        self._load_prefs()
+        self._flood_transport_key = None
+        self._flood_unscoped = False
+        self._apply_prefs_to_runtime()
+
+    def _apply_prefs_to_runtime(self) -> None:
+        """Hook: push :attr:`prefs` into live components after a (re)load."""
+
+    def request_reboot(self) -> bool:
+        """Firmware ``reboot`` for a Python companion: reload the settings, then
+        tell ``reboot`` subscribers (a frame server drops its app client, which
+        reconnects and re-syncs exactly as after a real reboot).
+
+        The drop happens even if the reload fails: firmware's reboot always
+        ends the session, and the app must not be told it succeeded while
+        staying connected.
+        """
+        try:
+            self.reload_settings()
+        except Exception as e:
+            logger.error("reboot: reloading settings failed: %s", e, exc_info=True)
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return True  # no event loop: nobody to notify
+        self._spawn_background_task(self._fire_callbacks("reboot"), "reboot")
+        return True
+
+    def run_cli_command(self, command: str, sender_timestamp: int = 0) -> str:
+        """Run one command on this companion's CLI and return the reply text.
+
+        Serves both ``CMD_RUN_CLI_COMMAND`` (``sender_timestamp`` 0) and a
+        ``TXT_TYPE_CLI_COMMAND`` from a contact allowed to use the remote CLI.
+        """
+        return self.cli.handle(command, sender_timestamp)
 
     def get_self_info(self) -> NodePrefs:
         """Return a copy of the current node preferences."""
@@ -367,6 +477,37 @@ class _DeviceConfigMixin:
         if effective_key is None:
             return
         self._scope_packet(pkt, effective_key)
+
+    def _apply_explicit_flood_scope(self, pkt: Packet, transport_key) -> None:
+        """Scope one packet with a caller-supplied key, ignoring node scope state.
+
+        The per-message counterpart to :meth:`_apply_flood_scope`: it takes the
+        place of the whole resolution chain (force-unscoped flag, transient
+        override, persisted default) for this packet only, and touches no stored
+        state. Firmware has no equivalent -- ``MyMesh::sendFloodScoped`` reads
+        ``send_unscoped``/``send_scope``/``default_scope_key``, with a
+        ``// TODO: have per-channel send_scope`` where this would go -- so the
+        RF result is exactly what firmware emits for
+        ``sendFloodScoped(scope, pkt)`` once a scope has been resolved.
+
+        The key is validated by :func:`normalize_flood_scope_key`, which the
+        caller is expected to have run already; re-running it here is cheap and
+        keeps the helper safe to call directly.
+
+        Marks the packet scope-applied on the same terms as its sibling. For a
+        packet that ends up scoped the mark is belt-and-braces -- the route is
+        now TRANSPORT_FLOOD and the dispatcher only re-scopes ROUTE_TYPE_FLOOD,
+        so the codes survive on that alone. It earns its keep by recording
+        *ownership*: it is what a later resolver, or a caller that resets the
+        route, reads to know this packet's scope was already decided here.
+        """
+        key = normalize_flood_scope_key(transport_key)
+        if getattr(pkt, "_flood_scope_applied", False):
+            return
+        if pkt.get_route_type() != ROUTE_TYPE_FLOOD:
+            return  # only scope plain floods, exactly as _apply_flood_scope does
+        pkt._flood_scope_applied = True
+        self._scope_packet(pkt, key)
 
     def _apply_default_flood_scope(self, pkt: Packet) -> None:
         """Scope a flood packet with the persisted default scope only.

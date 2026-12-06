@@ -94,6 +94,10 @@ class _CallbackMixin:
         """Register a channel-data callback receiving one ``ChannelDataEvent``."""
         self.add_push_callback("channel_data_event", callback)
 
+    def on_message_sent(self, callback: Callable) -> None:
+        """Register a sent-text callback receiving one ``SentMessageEvent``."""
+        self.add_push_callback("message_sent", callback)
+
     @staticmethod
     async def _call_legacy(callback: Callable, *args: Any) -> None:
         """Invoke a legacy positional callback, awaiting it when async."""
@@ -200,6 +204,8 @@ class _CallbackMixin:
         )
         contact.out_path_len = path_len
         contact.out_path = path_bytes
+        # As BaseChatMesh::onContactPathRecv does, so CMD_GET_CONTACTS since a cursor returns it.
+        contact.lastmod = int(time.time())
         self.contacts.update(contact)
         await self._fire_callbacks("contact_path_updated", contact)
 
@@ -311,11 +317,11 @@ class _CallbackMixin:
         tag_bytes: bytes,
         response_data: bytes,
         path_info: Optional[tuple] = None,
-    ) -> None:
-        """Called when binary response (tag + data, optional path) received."""
+    ) -> bool:
+        """Deliver a binary response; return whether a pending request claimed it."""
         if path_info is not None:
             if await self._try_handle_path_discovery(tag_bytes, path_info):
-                return
+                return True
         self.cleanup_expired_binary_requests()
         tag_hex = tag_bytes.hex()
         info = self._pending_binary_requests.pop(tag_hex, None)
@@ -331,7 +337,7 @@ class _CallbackMixin:
                 list(self._pending_binary_requests.keys()),
             )
             await self._fire_callbacks("binary_response", tag_bytes, response_data)
-            return
+            return False
         request_type = info["request_type"]
         logger.debug(
             "[PATHDIAG] anon/binary response MATCHED tag=%s type=%s (%dB)",
@@ -356,6 +362,7 @@ class _CallbackMixin:
         await self._fire_callbacks(
             "binary_response", tag_bytes, response_data, parsed, request_type
         )
+        return True
 
     async def _try_handle_path_discovery(self, tag_bytes: bytes, path_info: tuple) -> bool:
         """If tag is pending path discovery, fire path_discovery_response and return True."""

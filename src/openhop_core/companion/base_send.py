@@ -25,9 +25,11 @@ from ..protocol.constants import (
     REQ_TYPE_GET_STATUS,
     REQ_TYPE_GET_TELEMETRY_DATA,
     ROUTE_TYPE_DIRECT,
+    ROUTE_TYPE_TRANSPORT_DIRECT,
     TELEM_PERM_BASE,
 )
 from ..protocol.packet_utils import PathUtils
+from .base_config import normalize_flood_scope_key
 from .base_support import ResponseWaiter, _fmt_path, _fmt_path_len, adv_type_to_flags
 from .constants import (
     ADV_TYPE_NONE,
@@ -43,7 +45,7 @@ from .constants import (
     TXT_TYPE_CLI_DATA,
     TXT_TYPE_PLAIN,
 )
-from .models import Contact, QueuedMessage, SentResult
+from .models import Contact, QueuedMessage, SentMessageEvent, SentResult
 from .timing import (
     DEFAULT_MAX_ATTEMPTS,
     calc_direct_timeout_ms_for_hops,
@@ -114,7 +116,7 @@ class _SendOpsMixin:
         return success
 
     async def share_contact(self, pub_key: bytes) -> bool:
-        """Share a contact's advert on zero hops (direct route, empty path).
+        """Share a contact's advert on zero hops with transport codes {0, 0}.
 
         Matches firmware ``BaseChatMesh::shareContactZeroHop``: replay the last stored
         raw ADVERT wire bytes for this contact (see ``Contact.last_advert_packet``),
@@ -141,8 +143,8 @@ class _SendOpsMixin:
                         "Cached advert pubkey does not match contact key; refusing share"
                     )
                     return False
-            # Mesh::sendZeroHop (non-transport): direct route, path_len=0, empty path
-            pkt.header = (pkt.header & ~PH_ROUTE_MASK) | ROUTE_TYPE_DIRECT
+            # Firmware's transport-direct {0, 0} marker identifies a contact share.
+            pkt.header = (pkt.header & ~PH_ROUTE_MASK) | ROUTE_TYPE_TRANSPORT_DIRECT
             pkt.transport_codes = [0, 0]
             pkt.path_len = 0
             pkt.path = bytearray()
@@ -423,6 +425,8 @@ class _SendOpsMixin:
         try:
             is_flood = proxy.out_path_len < 0
             msg_type = "flood" if is_flood else "direct"
+            if timestamp is None:
+                timestamp = PacketBuilder._get_timestamp()
             pkt, ack_crc = PacketBuilder.create_text_message(
                 contact=proxy,
                 local_identity=self._identity,
@@ -434,6 +438,7 @@ class _SendOpsMixin:
             )
             self._apply_flood_scope(pkt)
             self._apply_path_hash_mode(pkt)
+            packet_hash = pkt.calculate_packet_hash()
             is_cli = txt_type in (TXT_TYPE_CLI_DATA, TXT_TYPE_CLI_COMMAND)
             # Firmware reports expected_ack = 0 for either CLI type (MyMesh.cpp
             # CMD_SEND_TXT_MSG) and skips its expected_ack_table entry on a zero
@@ -443,6 +448,18 @@ class _SendOpsMixin:
             reported_ack = 0 if is_cli else ack_crc
             effective_wait_ack = wait_for_ack and not is_cli
             if not is_cli:
+                # Ahead of the send time, so a subscriber cannot add to the trip time.
+                await self._fire_callbacks(
+                    "message_sent",
+                    SentMessageEvent(
+                        text,
+                        timestamp,
+                        txt_type,
+                        recipient_key=pub_key,
+                        expected_ack=ack_crc,
+                        packet_hash=packet_hash,
+                    ),
+                )
                 self._track_pending_ack(ack_crc)
             if effective_wait_ack:
                 success = await self._send_packet(pkt, wait_for_ack=True, expected_crc=ack_crc)
@@ -455,6 +472,7 @@ class _SendOpsMixin:
                     is_flood=is_flood,
                     expected_ack=reported_ack,
                     timeout_ms=None,
+                    packet_hash=packet_hash,
                 )
             success = await self._send_packet(pkt, wait_for_ack=False)
             if success:
@@ -466,6 +484,7 @@ class _SendOpsMixin:
                 is_flood=is_flood,
                 expected_ack=reported_ack,
                 timeout_ms=DEFAULT_RESPONSE_TIMEOUT_MS,
+                packet_hash=packet_hash,
             )
         except Exception as e:
             logger.error("Error sending text message: %s", e)
@@ -473,37 +492,79 @@ class _SendOpsMixin:
             return SentResult(success=False)
 
     async def send_channel_message(
-        self, channel_idx: int, text: str, timestamp: Optional[int] = None
-    ) -> bool:
-        """Send a message to a channel."""
+        self,
+        channel_idx: int,
+        text: str,
+        timestamp: Optional[int] = None,
+        *,
+        flood_scope_key: Optional[bytes] = None,
+    ) -> SentResult:
+        """Send a message to a channel.
+
+        ``flood_scope_key`` overrides the flood scope for this one message. With
+        ``None`` (the default) the node's own resolution applies, unchanged:
+        force-unscoped flag, then transient override, then persisted default,
+        then plain flood. A 16-byte non-null key replaces all of that for this
+        packet and this packet only -- no node, dispatcher or preference state
+        is read or written, so concurrent sends cannot see each other's scope.
+
+        Returns a ``SentResult`` as ``send_text_message`` does: truthy on
+        success, with the sent packet's ``packet_hash``.
+
+        Raises ``ValueError`` for a key that is not exactly 16 non-zero bytes.
+        That check runs before any packet is built and outside the send's
+        exception handling, so a bad key surfaces as an argument error rather
+        than as the failed result that means "transmit failed".
+        """
+        if flood_scope_key is not None:
+            # Validated out here on purpose: the try below turns every exception
+            # into a failed result, which would hide a malformed key behind an
+            # ordinary send failure and leave callers (the Frame extension
+            # included) unable to tell the two apart.
+            flood_scope_key = normalize_flood_scope_key(flood_scope_key)
         channel = self.channels.get(channel_idx)
         if not channel:
             logger.warning("Channel %s not found", channel_idx)
-            return False
+            return SentResult(success=False)
         try:
+            if timestamp is None:
+                timestamp = PacketBuilder._get_timestamp()
             pkt = PacketBuilder.create_group_datagram(
                 group_name=channel.name,
                 local_identity=self._identity,
                 message=text,
                 sender_name=self.prefs.node_name,
-                channels_config=self.channels.get_channels(),
+                # This slot alone: the builder finds the secret by name, and two
+                # slots can share a name (firmware sends by slot, MyMesh.cpp
+                # CMD_SEND_CHANNEL_TXT_MSG).
+                channels_config=[{"name": channel.name, "secret": channel.secret}],
                 timestamp=timestamp,
             )
-            self._apply_flood_scope(pkt)
+            # Attached to the freshly built packet with no await in between, so
+            # the override travels with this packet rather than with the node.
+            if flood_scope_key is None:
+                self._apply_flood_scope(pkt)
+            else:
+                self._apply_explicit_flood_scope(pkt, flood_scope_key)
             self._apply_path_hash_mode(pkt)
+            packet_hash = pkt.calculate_packet_hash()
             # Record before awaiting the transport because Repeater can queue
             # a local transmission back through its companion bridges first.
             self._check_and_track_group_packet(pkt)
+            await self._fire_callbacks(
+                "message_sent",
+                SentMessageEvent(text, timestamp, channel_idx=channel_idx, packet_hash=packet_hash),
+            )
             success = await self._send_packet(pkt, wait_for_ack=False)
             if success:
                 self.stats.record_tx(is_flood=True)
             else:
                 self.stats.record_tx_error()
-            return success
+            return SentResult(success=success, is_flood=True, packet_hash=packet_hash)
         except Exception as e:
             logger.error("Error sending channel message: %s", e)
             self.stats.record_tx_error()
-            return False
+            return SentResult(success=False)
 
     async def send_channel_data(
         self,
@@ -1175,7 +1236,7 @@ class _SendOpsMixin:
         """Adaptive response timeout (seconds) for a request packet.
 
         Mirrors firmware calcFloodTimeoutMillisFor / calcDirectTimeoutMillisFor
-        using the radio's SF/BW/CR and the packet's on-air length, so a lost
+        using the radio's SF/BW/CR/preamble and the packet's on-air length, so a lost
         round-trip is retried on a ~3s cadence instead of a fixed 10-15s wait.
         """
         try:
@@ -1187,6 +1248,7 @@ class _SendOpsMixin:
                 sf=int(getattr(self.prefs, "spreading_factor", 10)),
                 bw_hz=int(getattr(self.prefs, "bandwidth_hz", 250000)),
                 cr=int(getattr(self.prefs, "coding_rate", 5)),
+                preamble_symbols=int(self._radio_config.get("preamble_length", 8)),
             )
             return ms / 1000.0
         except Exception:
