@@ -7,6 +7,7 @@ from typing import Iterable, List, Optional, Sequence
 
 from .constants import ROUTE_TYPE_FLOOD, ROUTE_TYPE_TRANSPORT_FLOOD
 from .packet import Packet
+from .packet_utils import PathUtils
 from .transport_keys import calc_transport_code, get_auto_key_for, scope_packet
 
 # Region flags mirror the MeshCore C++ definitions in RegionMap.h
@@ -312,3 +313,21 @@ def apply_reply_scope(reply_pkt: Packet, request_pkt: Optional[Packet]) -> None:
         reply_pkt._flood_scope_applied = True
         return
     # Rows 3 and 4: left unmarked for the send layer.
+
+
+def prepare_flood_reply(reply_pkt: Packet, request_pkt: Optional[Packet]) -> None:
+    """Firmware's sendFloodReply(reply, delay, packet->getPathHashSize()).
+
+    The reply accumulates its path at the request's hash width, not this
+    node's own preference: the width is marked applied so the dispatcher's
+    node-default path_hash_mode does not overwrite it on the way out. A DIRECT
+    request that reached us has had its hops removed, but path_len bits 6-7
+    still carry the width it was routed at. The scope follows
+    ``apply_reply_scope``: an unresolved one is left to the send layer.
+    """
+    path_len = getattr(request_pkt, "path_len", 0) or 0
+    hash_size = (
+        PathUtils.get_path_hash_size(path_len) if PathUtils.is_valid_path_len(path_len) else 1
+    )
+    reply_pkt.apply_path_hash_mode(hash_size - 1, mark_applied=True)
+    apply_reply_scope(reply_pkt, request_pkt)

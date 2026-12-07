@@ -78,7 +78,24 @@ class TestInvalidTextIsDropped:
         self.handler._build_ack_responses.assert_called_once()
         self.events.publish_sync.assert_called_once()
         assert pkt.decrypted["text"] == "hello"
+        assert pkt.decrypted["sender_pubkey"] == self.sender.get_public_key()
         self.invalid.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_reused_packet_does_not_retain_text_when_vetoed(self):
+        pkt, _ = _dm(self.sender, self.local, b"hello")
+        assert (await self.handler(pkt)).authenticated
+        assert pkt.decrypted["text"] == "hello"
+
+        vetoing_handler = TextMessageHandler(
+            self.local,
+            self.contacts,
+            MagicMock(),
+            self.send,
+            plaintext_veto_fn=lambda *_: True,
+        )
+        assert (await vetoing_handler(pkt)).authenticated
+        assert not pkt.decrypted
 
     @pytest.mark.asyncio
     async def test_signed_text_is_checked_after_the_author_prefix(self):

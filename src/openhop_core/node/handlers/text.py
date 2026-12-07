@@ -10,7 +10,7 @@ from ...protocol.constants import (
     TXT_TYPE_PLAIN,
     TXT_TYPE_SIGNED_PLAIN,
 )
-from ...protocol.region_map import apply_reply_scope
+from ...protocol.region_map import apply_reply_scope, prepare_flood_reply
 from ...protocol.text_guard import is_valid_utf8_text_and_padding
 from .base import BaseHandler
 from .result import HandlerResult
@@ -255,21 +255,14 @@ class TextMessageHandler(BaseHandler):
             # out_path unknown: flood the discrete ACK so it can reach the sender without a
             # known reverse path (mirrors firmware sendAckTo OUT_PATH_UNKNOWN -> sendFloodScoped;
             # a path-less direct ACK would not be relayed past direct neighbours). The
-            # dispatcher applies flood scope at send time.
+            # dispatcher supplies the default scope if the request's is unresolved.
             ack_packet = PacketBuilder.create_ack_from_bytes(ack_hash, route_type="flood")
             if self._server_acks:
                 # sendFloodReply(ack, TXT_ACK_DELAY, packet->getPathHashSize()):
                 # a server floods its ACK at the request's hash width.
-                in_path_len = getattr(packet, "path_len", 0) or 0
-                in_hash_size = (
-                    PathUtils.get_path_hash_size(in_path_len)
-                    if PathUtils.is_valid_path_len(in_path_len)
-                    else 1
-                )
-                ack_packet.apply_path_hash_mode(in_hash_size - 1, mark_applied=True)
-            # Firmware sendAckTo with OUT_PATH_UNKNOWN floods the ACK at TXT_ACK_DELAY.
-            # Scope the discrete flood ACK to the request's region.
-            apply_reply_scope(ack_packet, packet)
+                prepare_flood_reply(ack_packet, packet)
+            else:
+                apply_reply_scope(ack_packet, packet)
             self.log(f"FLOOD ACK timing (no out_path) - delay:{TXT_ACK_DELAY_MS}ms")
             return [(ack_packet, TXT_ACK_DELAY_MS / 1000.0)]
 
@@ -370,6 +363,8 @@ class TextMessageHandler(BaseHandler):
         a dest-hash collision), so the caller may forward/re-flood it instead of
         dropping it.
         """
+        # A packet can be offered to more than one local identity.
+        packet.decrypted = {}
         if len(packet.payload) < 4:
             self.log("TXT_MSG payload too short to decrypt")
             return HandlerResult.not_for_us()
@@ -396,10 +391,10 @@ class TextMessageHandler(BaseHandler):
         shared_secret = None
         for contact in candidates:
             try:
-                pubkey_bytes = self._contact_pubkey_bytes(contact)
-                if len(pubkey_bytes) != 32:
+                sender_pubkey = self._contact_pubkey_bytes(contact)
+                if len(sender_pubkey) != 32:
                     continue
-                peer_id = Identity(pubkey_bytes)
+                peer_id = Identity(sender_pubkey)
                 ss = peer_id.calc_shared_secret(self.local_identity.get_private_key())
                 aes_key = ss[:16]
                 decrypted = CryptoUtils.mac_then_decrypt(aes_key, ss, payload)
@@ -451,7 +446,6 @@ class TextMessageHandler(BaseHandler):
             sender_prefix = bytes(decrypted[5:9])
             message_body = decrypted[9:]
 
-        sender_pubkey = self._contact_pubkey_bytes(matched_contact)
         timestamp_int = int.from_bytes(timestamp, "little")
 
         if self._plaintext_gate is not None:
@@ -566,19 +560,13 @@ class TextMessageHandler(BaseHandler):
         else:
             self.log(f"Received TXT_MSG: {decoded_msg}")
 
-        # Publish the text, its type and the sender's timestamp before any branch
-        # below can return, so every caller sees the same shape whether or not
-        # the message is intercepted. All three ride along because a downstream
-        # node needs them and cannot recover them once the plaintext is gone:
-        # firmware's simple_repeater and simple_room_server gate their CLI on
-        # the type ({PLAIN, CLI_DATA, CLI_COMMAND}, and the room server tells a
-        # post from a command by it), and both guard replays on the timestamp
-        # against the client's stored watermark. It is the *sender's* clock,
-        # which may be wrong -- it is a replay watermark, not a wall clock.
+        # Publish before CLI reply interception. Servers dispatch on the type
+        # and use the sender's timestamp as a replay watermark for this key.
         packet.decrypted = {
             "text": decoded_msg,
             "txt_type": txt_type,
             "sender_timestamp": timestamp_int,
+            "sender_pubkey": sender_pubkey,
         }
 
         # Intercept as a repeater-command response only for CLI_DATA replies whose

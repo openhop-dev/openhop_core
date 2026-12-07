@@ -945,6 +945,7 @@ class TestTextMessageHandler:
             "text": "fw v1",
             "txt_type": TXT_TYPE_CLI_DATA,
             "sender_timestamp": 0x5EEDBEEF,
+            "sender_pubkey": sender.get_public_key(),
         }
 
     @pytest.mark.asyncio
