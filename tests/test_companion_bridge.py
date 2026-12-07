@@ -1346,14 +1346,14 @@ class TestCompanionBridgeNodeDiscoveredAdvertPipeline:
         bridge = CompanionBridge(LocalIdentity(), injector)
         for crc in range(MAX_PENDING_ACK_CRCS):
             bridge._track_pending_ack(crc)
-        assert len(bridge._pending_ack_crcs) == MAX_PENDING_ACK_CRCS
+        assert len(bridge._pending_acks) == MAX_PENDING_ACK_CRCS
 
         # One more send evicts the oldest (crc 0), never the newest.
         newest = MAX_PENDING_ACK_CRCS
         bridge._track_pending_ack(newest)
-        assert len(bridge._pending_ack_crcs) == MAX_PENDING_ACK_CRCS
-        assert 0 not in bridge._pending_ack_crcs
-        assert newest in bridge._pending_ack_crcs
+        assert len(bridge._pending_acks) == MAX_PENDING_ACK_CRCS
+        assert 0 not in bridge._pending_acks
+        assert newest in bridge._pending_acks
 
         # The newest send can still be confirmed.
         confirmed = []
@@ -1370,7 +1370,8 @@ class TestCompanionBridgeNodeDiscoveredAdvertPipeline:
         crc = 0x1234ABCD
         bridge._track_pending_ack(crc)
         # Backdate the recorded send time by ~50 ms so the trip is measurable.
-        bridge._pending_ack_crcs[crc] -= 0.05
+        sent_at, recipient = bridge._pending_acks[crc]
+        bridge._pending_acks[crc] = (sent_at - 0.05, recipient)
         assert await bridge._try_confirm_send(crc) is True
         assert len(calls) == 1
         assert calls[0][0] == crc

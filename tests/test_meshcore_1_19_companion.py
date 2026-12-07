@@ -127,14 +127,33 @@ async def test_direct_ack_or_unknown_recipient_does_not_retry(with_key):
     teacher.maybe_teach_from_flood_reply.assert_not_awaited()
 
 
-def test_pending_recipient_is_evicted_with_its_crc():
+def test_resending_refreshes_pending_ack_time_recipient_and_position(monkeypatch):
     from openhop_core.companion.constants import MAX_PENDING_ACK_CRCS
 
     bridge = CompanionBridge(LocalIdentity(), AsyncMock())
-    for crc in range(MAX_PENDING_ACK_CRCS + 1):
-        bridge._track_pending_ack(crc, recipient_key=bytes([1] * 32))
-    assert 0 not in bridge._pending_ack_recipients
-    assert len(bridge._pending_ack_recipients) == MAX_PENDING_ACK_CRCS
+    clock = Mock(monotonic=Mock(return_value=10.0))
+    monkeypatch.setattr("openhop_core.companion.base_send.time", clock)
+    for crc in range(MAX_PENDING_ACK_CRCS):
+        bridge._track_pending_ack(crc, recipient_key=b"\x01" * 32)
+
+    clock.monotonic.return_value = 20.0
+    bridge._track_pending_ack(0, recipient_key=b"\x02" * 32)
+    bridge._track_pending_ack(MAX_PENDING_ACK_CRCS)
+
+    assert bridge._pending_acks[0] == (20.0, b"\x02" * 32)
+    assert 1 not in bridge._pending_acks
+    assert len(bridge._pending_acks) == MAX_PENDING_ACK_CRCS
+
+    bridge._track_pending_ack(0)
+    assert bridge._pending_acks[0] == (20.0, None)
+
+
+def test_bridge_import_private_key_clears_pending_acks():
+    bridge = CompanionBridge(LocalIdentity(), AsyncMock())
+    bridge._track_pending_ack(42, recipient_key=LocalIdentity().get_public_key())
+
+    assert bridge.import_private_key(bytes(range(32))) is True
+    assert not bridge._pending_acks
 
 
 @pytest.mark.asyncio

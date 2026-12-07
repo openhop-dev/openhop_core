@@ -1737,15 +1737,13 @@ class _SendOpsMixin:
         send is never silently untracked in favour of a stale one.
         """
         # Re-inserting refreshes both position and send time for a resend.
-        self._pending_ack_crcs.pop(ack_crc, None)
-        self._pending_ack_crcs[ack_crc] = time.monotonic()
-        recipients = self._pending_ack_recipients
-        recipients.pop(ack_crc, None)
-        if recipient_key is not None:
-            recipients[ack_crc] = bytes(recipient_key)
-        while len(self._pending_ack_crcs) > MAX_PENDING_ACK_CRCS:
-            evicted, _ = self._pending_ack_crcs.popitem(last=False)  # evict oldest
-            recipients.pop(evicted, None)
+        self._pending_acks.pop(ack_crc, None)
+        self._pending_acks[ack_crc] = (
+            time.monotonic(),
+            bytes(recipient_key) if recipient_key is not None else None,
+        )
+        if len(self._pending_acks) > MAX_PENDING_ACK_CRCS:
+            self._pending_acks.popitem(last=False)
 
     async def _try_confirm_send(self, crc: int, packet: Any = None) -> bool:
         """If CRC is pending, discard it and fire send_confirmed. Returns True if fired.
@@ -1753,10 +1751,10 @@ class _SendOpsMixin:
         Passes the round-trip time in milliseconds (now - send time), mirroring
         firmware processAck (trip_time = getMillis() - expected_ack_table[i].msg_sent).
         """
-        sent_at = self._pending_ack_crcs.pop(crc, None)
-        recipient_key = self._pending_ack_recipients.pop(crc, None)
-        if sent_at is None:
+        pending = self._pending_acks.pop(crc, None)
+        if pending is None:
             return False
+        sent_at, recipient_key = pending
         trip_ms = max(0, int(round((time.monotonic() - sent_at) * 1000)))
         # Queue the retry before the subscribers run: firmware schedules it as
         # the ACK is matched, and a slow subscriber must not hold it back.

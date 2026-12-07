@@ -558,6 +558,7 @@ class CompanionBridge(CompanionBase):
     def import_private_key(self, key: bytes) -> bool:
         try:
             self._identity = LocalIdentity(seed=key)
+            self._pending_acks.clear()
             logger.info("Imported new identity: %s...", self._identity.get_public_key().hex()[:16])
             return True
         except Exception as e:

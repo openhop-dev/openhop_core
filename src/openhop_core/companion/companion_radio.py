@@ -507,7 +507,7 @@ class CompanionRadio(CompanionBase):
     def import_private_key(self, key: bytes) -> bool:
         try:
             self._identity = LocalIdentity(seed=key)
-            self._pending_ack_crcs.clear()
+            self._pending_acks.clear()
             self.node = MeshNode(
                 radio=self._radio,
                 local_identity=self._identity,
