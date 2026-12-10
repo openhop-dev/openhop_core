@@ -96,6 +96,7 @@ class _ContactChannelMixin:
                 name=self.prefs.node_name,
                 lat=lat,
                 lon=lon,
+                feature2=self.prefs.advert_feature2,
                 flags=flags,
                 route_type="flood",
             )
