@@ -195,6 +195,9 @@ class NodePrefs:
     # Listen-before-talk (CLI `cad`, firmware `cad_enabled`), for a companion
     # that owns its radio. None = never set: the radio keeps its configured mode.
     cad_enabled: Optional[bool] = None
+    # Advert feature 2 (2 bytes, flag 0x40) sent in this node's own adverts.
+    # 0 = none, as firmware sends today. Lets a host mark its nodes' adverts.
+    advert_feature2: int = 0
 
 
 @dataclass

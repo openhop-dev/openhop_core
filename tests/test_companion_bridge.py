@@ -18,6 +18,8 @@ from openhop_core.companion.timing import estimate_airtime_ms
 from openhop_core.node.events import MeshEvents
 from openhop_core.protocol import CryptoUtils, Identity, LocalIdentity, Packet, PacketBuilder
 from openhop_core.protocol.constants import (
+    ADVERT_FLAG_HAS_FEATURE2,
+    ADVERT_FLAG_HAS_LOCATION,
     PAYLOAD_TYPE_ACK,
     PAYLOAD_TYPE_ADVERT,
     PAYLOAD_TYPE_ANON_REQ,
@@ -25,10 +27,13 @@ from openhop_core.protocol.constants import (
     PAYLOAD_TYPE_RAW_CUSTOM,
     PAYLOAD_TYPE_RESPONSE,
     PAYLOAD_TYPE_TXT_MSG,
+    PUB_KEY_SIZE,
     REQ_TYPE_GET_TELEMETRY_DATA,
     ROUTE_TYPE_DIRECT,
     ROUTE_TYPE_FLOOD,
+    SIGNATURE_SIZE,
     TELEM_PERM_BASE,
+    TIMESTAMP_SIZE,
 )
 from openhop_core.protocol.packet_utils import PathUtils
 
@@ -401,6 +406,43 @@ class TestCompanionBridgeAdvertise:
         assert (pkt.header >> 2) & 0x0F == PAYLOAD_TYPE_ADVERT
         assert wait_for_ack is False
         assert bridge.stats.get_totals()["flood_tx"] == 1
+
+    async def test_advertise_carries_no_feature2_by_default(self):
+        injector = MockPacketInjector()
+        bridge = CompanionBridge(LocalIdentity(), injector)
+        await bridge.advertise(flood=True)
+        appdata = injector.calls[0][0].payload[PUB_KEY_SIZE + TIMESTAMP_SIZE + SIGNATURE_SIZE :]
+        assert not appdata[0] & ADVERT_FLAG_HAS_FEATURE2
+
+    async def test_advertise_carries_advert_feature2_signed(self):
+        injector = MockPacketInjector()
+        identity = LocalIdentity()
+        bridge = CompanionBridge(identity, injector)
+        bridge.prefs.advert_feature2 = 0x5642
+        bridge.prefs.advert_loc_policy = 1
+        bridge.prefs.latitude, bridge.prefs.longitude = 51.5, -0.1
+        await bridge.advertise(flood=True)
+        payload = bytes(injector.calls[0][0].payload)
+        sig_start = PUB_KEY_SIZE + TIMESTAMP_SIZE
+        appdata = payload[sig_start + SIGNATURE_SIZE :]
+        assert appdata[0] & ADVERT_FLAG_HAS_FEATURE2
+        assert appdata[0] & ADVERT_FLAG_HAS_LOCATION
+        # flags, lat, lon, then feature 2 (no feature 1)
+        assert int.from_bytes(appdata[9:11], "little") == 0x5642
+        signed = payload[:sig_start] + appdata
+        assert Identity(payload[:PUB_KEY_SIZE]).verify(
+            signed, payload[sig_start : sig_start + SIGNATURE_SIZE]
+        )
+
+    async def test_self_export_carries_advert_feature2(self):
+        bridge = CompanionBridge(LocalIdentity(), MockPacketInjector())
+        bridge.prefs.advert_feature2 = 0x5642
+        raw = bridge.export_contact()
+        pkt = Packet()
+        pkt.read_from(raw)
+        appdata = bytes(pkt.payload)[PUB_KEY_SIZE + TIMESTAMP_SIZE + SIGNATURE_SIZE :]
+        assert appdata[0] & ADVERT_FLAG_HAS_FEATURE2
+        assert int.from_bytes(appdata[1:3], "little") == 0x5642
 
 
 # ---------------------------------------------------------------------------
