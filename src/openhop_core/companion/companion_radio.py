@@ -270,6 +270,7 @@ class CompanionRadio(CompanionBase):
         self._cancel_remote_cli_replies()
         self._clear_pending_frame_logins()
         try:
+            self.node.dispatcher.remove_raw_rx_subscriber(self._on_raw_rx_count)
             self.node.dispatcher.remove_raw_packet_subscriber(self._on_raw_packet_rx_log)
             protocol_handler = self.node.dispatcher.protocol_response_handler
             teacher = getattr(protocol_handler, "return_path_teacher", None)
@@ -544,6 +545,14 @@ class CompanionRadio(CompanionBase):
                 radio_stats["noise_floor"] = noise_floor
         return radio_stats
 
+    def _get_packet_stats(self) -> dict:
+        totals = super()._get_packet_stats()
+        # Firmware n_recv_errors: frames the radio failed to read (CRC errors).
+        crc_errors = getattr(self._radio, "crc_error_count", None)
+        if isinstance(crc_errors, int):
+            totals["recv_errors"] = crc_errors
+        return totals
+
     # -------------------------------------------------------------------------
     # Internal
     # -------------------------------------------------------------------------
@@ -553,6 +562,7 @@ class CompanionRadio(CompanionBase):
         dispatcher.set_packet_received_callback(self._on_packet_received)
         dispatcher.set_packet_sent_callback(self._on_packet_sent)
         dispatcher.set_ack_received_listener(self._on_ack_received)
+        dispatcher.add_raw_rx_subscriber(self._on_raw_rx_count)
         dispatcher.add_raw_packet_subscriber(self._on_raw_packet_rx_log)
         dispatcher.raw_data_received_callback = self._on_raw_custom_received
         login_handler = getattr(dispatcher, "login_response_handler", None)
@@ -584,17 +594,24 @@ class CompanionRadio(CompanionBase):
             dispatcher.trace_handler.on_trace_complete = self._on_trace_complete
 
     async def _on_packet_received(self, pkt: Any) -> None:
-        route_type = pkt.get_route_type()
-        is_flood = route_type in (ROUTE_TYPE_FLOOD, ROUTE_TYPE_TRANSPORT_FLOOD)
-        self.stats.record_rx(is_flood=is_flood)
         if pkt.get_payload_type() == PAYLOAD_TYPE_GRP_DATA:
             await self._handle_group_data_packet(pkt)
 
     async def _on_raw_packet_rx_log(self, pkt: Any, data: bytes, analysis: Any) -> None:
-        """Dispatcher raw-packet subscriber: fire rx_log_data(snr, rssi, raw_bytes)."""
+        """Dispatcher raw-packet subscriber: fire rx_log_data(snr, rssi, raw_bytes).
+
+        Also counts flood/direct receptions here, before duplicate filtering,
+        as firmware does in Dispatcher::checkRecv (parity for CMD_GET_STATS).
+        """
+        route_type = pkt.get_route_type()
+        self.stats.record_rx(is_flood=route_type in (ROUTE_TYPE_FLOOD, ROUTE_TYPE_TRANSPORT_FLOOD))
         snr = getattr(pkt, "snr", getattr(pkt, "_snr", 0.0))
         rssi = getattr(pkt, "rssi", getattr(pkt, "_rssi", 0))
         await self._fire_callbacks("rx_log_data", snr, rssi, data)
+
+    async def _on_raw_rx_count(self, data: bytes, rssi: int, snr: float) -> None:
+        """Dispatcher raw-RX subscriber: count every frame the radio delivered."""
+        self.stats.record_recv()
 
     async def _on_ack_received(self, crc: int) -> bool:
         """Called by dispatcher when an ACK CRC is received; fire send_confirmed if pending.

@@ -227,6 +227,7 @@ class PacketStats:
     direct_tx: int = 0
     direct_rx: int = 0
     tx_errors: int = 0
+    recv: int = 0
 
 
 @dataclass

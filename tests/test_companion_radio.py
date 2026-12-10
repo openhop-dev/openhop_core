@@ -506,6 +506,53 @@ class TestCompanionRadioStats:
         assert "direct_rx" in tot
         assert "tx_errors" in tot
 
+    async def test_packet_counters_include_duplicates_like_firmware(self):
+        """Firmware counts every reception before dedupe (Dispatcher::checkRecv),
+        so a flood packet heard twice counts twice in recv and flood_rx."""
+        radio = MockRadio()
+        comp = CompanionRadio(radio, LocalIdentity())
+        await comp.start()
+        pkt = Packet()
+        pkt.header = (PAYLOAD_TYPE_ACK << 2) | ROUTE_TYPE_FLOOD
+        pkt.payload = bytearray(b"\x05\x06\x07\x08")
+        pkt.payload_len = 4
+        pkt.path_len = 0
+        raw = pkt.write_to()
+        await comp.node.dispatcher._process_received_packet(raw, rssi=-90, snr=2.0)
+        await comp.node.dispatcher._process_received_packet(raw, rssi=-95, snr=1.0)
+        await comp.stop()
+
+        tot = comp.get_stats(2)
+        assert tot["recv"] == 2
+        assert tot["flood_rx"] == 2
+        assert tot["direct_rx"] == 0
+
+    async def test_recv_counts_frames_that_do_not_parse(self):
+        radio = MockRadio()
+        comp = CompanionRadio(radio, LocalIdentity())
+        await comp.start()
+        await comp.node.dispatcher._process_received_packet(b"\xff", rssi=-100, snr=-5.0)
+        await comp.stop()
+
+        tot = comp.get_stats(2)
+        assert tot["recv"] == 1
+        assert tot["flood_rx"] + tot["direct_rx"] == 0
+
+    async def test_sent_matches_completed_transmissions(self):
+        radio = MockRadio()
+        comp = CompanionRadio(radio, LocalIdentity())
+        await comp.advertise(flood=True)
+        await comp.advertise(flood=False)
+        tot = comp.get_stats(2)
+        assert tot["sent"] == 2 == tot["flood_tx"] + tot["direct_tx"]
+
+    def test_recv_errors_come_from_radio_crc_count(self):
+        class CrcRadio(MockRadio):
+            crc_error_count = 7
+
+        assert CompanionRadio(CrcRadio(), LocalIdentity()).get_stats(2)["recv_errors"] == 7
+        assert "recv_errors" not in CompanionRadio(MockRadio(), LocalIdentity()).get_stats(2)
+
     def test_get_stats_radio_surfaces_cached_noise_floor(self):
         class NoiseRadio(MockRadio):
             def get_cached_noise_floor(self):
@@ -940,9 +987,7 @@ class TestRepeaterCommandCorrelation:
         await task
 
         task = asyncio.create_task(
-            comp.send_repeater_command(
-                rpt_contact.public_key, "ver", txt_type=TXT_TYPE_CLI_COMMAND
-            )
+            comp.send_repeater_command(rpt_contact.public_key, "ver", txt_type=TXT_TYPE_CLI_COMMAND)
         )
         await _wait_until(lambda: len(radio.sent) >= 2)
         assert self._sent_txt_type(comp, rpt_identity, radio.sent[1]) == TXT_TYPE_CLI_COMMAND
