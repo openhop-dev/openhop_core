@@ -213,7 +213,7 @@ class TestContactStore:
 
     def test_load_from(self):
         store = ContactStore(max_contacts=10)
-        contacts = [Contact(public_key=bytes([i] * 32), name=f"C{i}") for i in range(3)]
+        contacts = [Contact(public_key=bytes([i] * 32), name=f"C{i}") for i in range(1, 4)]
         store.load_from(contacts)
         assert store.get_count() == 3
         assert store.get_by_name("C1").name == "C1"

@@ -660,3 +660,35 @@ async def test_retry_keeps_the_first_tag_live_until_a_late_response_arrives():
     assert result["success"] is True
     assert result["response_text"] == "late"
     assert handler._response_waiters == {}
+
+
+@pytest.mark.asyncio
+async def test_room_status_starting_like_lpp_voltage_reaches_the_status_waiter_as_stats():
+    """[fails pre-fix] At 29,697 mV the battery field reads 01 74, the CayenneLPP
+    voltage signature. A reply to a status request is still a ServerStats."""
+    import struct
+
+    from openhop_core.protocol.constants import CONTACT_TYPE_ROOM_SERVER
+
+    bridge = CompanionBridge(LOCAL_IDENTITY, _PacketInjector())
+    room_key = SECOND_COLLIDING_PEER.get_public_key()
+    bridge.contacts.add(
+        Contact(public_key=room_key, name="Room", adv_type=CONTACT_TYPE_ROOM_SERVER)
+    )
+    handler = bridge._get_protocol_response_handler()
+    got = []
+    tag = 0x0BADF00D
+    handler.set_response_callback(room_key, tag, lambda *a: got.append(a), expect="stats")
+
+    stats = struct.pack(
+        "<HHhhIIIIIIIIHhHHHH", 29697, 0, -110, -80, 1, 2, 3, 4, 5, 6, 7, 8, 0, 40, 0, 0, 3, 4
+    )
+    assert stats[:2] == b"\x01\x74"
+    packet = _response_packet(LOCAL_IDENTITY, SECOND_COLLIDING_PEER, tag, stats)
+    await bridge.process_received_packet(packet)
+
+    ((ok, _text, parsed),) = got
+    assert ok and parsed["type"] == "stats"
+    assert parsed["batt_milli_volts"] == 29697
+    assert (parsed["n_posted"], parsed["n_post_push"]) == (3, 4)
+    assert parsed["raw_bytes"] == stats  # no AES padding forwarded

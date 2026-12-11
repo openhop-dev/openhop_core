@@ -279,8 +279,9 @@ async def test_self_advert_pushes_no_frame_to_client():
     assert bridge.contacts.get_count() == 0
 
 
-def test_build_advert_push_frames_name_truncated_to_32_bytes():
-    """Long name is truncated to 32 bytes in full frame."""
+def test_build_advert_push_frames_name_truncated_to_31_bytes_and_nul():
+    """A long name fills the 32-byte field as firmware's char name[32] does:
+    31 bytes and a terminating NUL."""
     pubkey = bytes(range(32))
     long_name = "A" * 64
     contact = Contact(public_key=pubkey, name=long_name)
@@ -288,7 +289,7 @@ def test_build_advert_push_frames_name_truncated_to_32_bytes():
     assert full is not None
     name_slice = full[36 + MAX_PATH_SIZE : 36 + MAX_PATH_SIZE + 32]
     assert len(name_slice) == 32
-    assert name_slice == b"A" * 32
+    assert name_slice == b"A" * 31 + b"\x00"
 
 
 class _MockBridgeSendRawDirect:
@@ -1150,11 +1151,13 @@ async def test_cmd_send_status_req_empty_raw_bytes_no_push():
 
 
 @pytest.mark.asyncio
-async def test_cmd_send_status_req_success_sends_push_with_data():
-    """Successful status request with data sends PUSH_CODE_STATUS_RESPONSE with raw_bytes."""
+@pytest.mark.parametrize("struct_len", [56, 52], ids=["repeater", "room"])
+async def test_cmd_send_status_req_success_sends_push_with_data(struct_len):
+    """Successful status request with data sends PUSH_CODE_STATUS_RESPONSE with raw_bytes:
+    a repeater's 56-byte RepeaterStats or a room's 52-byte ServerStats."""
     from openhop_core.companion.constants import PUSH_CODE_STATUS_RESPONSE
 
-    raw = b"\x01" * 56
+    raw = b"\x01" * struct_len
     bridge = Mock()
     bridge._start_status_request = AsyncMock(
         return_value={
@@ -1176,8 +1179,8 @@ async def test_cmd_send_status_req_success_sends_push_with_data():
     status_frames = [f for f in frames if f[0] == PUSH_CODE_STATUS_RESPONSE]
     assert frames[0] == bytes([RESP_CODE_SENT, 1]) + struct.pack("<II", 0x3344, 7000)
     assert len(status_frames) == 1
-    # Frame: cmd(1) + reserved(1) + pubkey_prefix(6) + raw_bytes(56) = 64
-    assert len(status_frames[0]) == 64
+    # Frame: cmd(1) + reserved(1) + pubkey_prefix(6) + the struct: 64 or 60
+    assert len(status_frames[0]) == 8 + struct_len
     assert status_frames[0][8:] == raw
 
 
@@ -3925,11 +3928,10 @@ async def test_openhop_scope_probe_returns_contract_marker_and_pubkey():
 @pytest.mark.parametrize(
     "payload",
     [
-        bytes([OPENHOP_CHANNEL_SCOPE_PROBE]) + bytes(4),  # short: caught by len < 6
         bytes([OPENHOP_CHANNEL_SCOPE_PROBE]) + bytes(6),  # long
         bytes([OPENHOP_CHANNEL_SCOPE_PROBE]) + b"\x00\x01\x00\x00\x00",  # reserved not zero
     ],
-    ids=["short", "long", "dirty-reserved"],
+    ids=["long", "dirty-reserved"],
 )
 async def test_openhop_scope_probe_malformed_is_illegal_arg(payload):
     server, frames, bridge = _ext_server()
@@ -3937,6 +3939,23 @@ async def test_openhop_scope_probe_malformed_is_illegal_arg(payload):
     await server._cmd_send_channel_txt_msg(payload)
 
     assert frames == [bytes([RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG])]
+    bridge.send_channel_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [b"", bytes([0]) + bytes(4), bytes([OPENHOP_CHANNEL_SCOPE_PROBE]) + bytes(4)],
+    ids=["empty", "plain-short", "probe-short"],
+)
+async def test_short_channel_send_is_unsupported_like_firmware(payload):
+    """MeshCore 1.19 needs len >= 7 for CMD_SEND_CHANNEL_TXT_MSG; a shorter
+    frame falls through to ERR_CODE_UNSUPPORTED_CMD, whatever its subtype."""
+    server, frames, bridge = _ext_server()
+
+    await server._cmd_send_channel_txt_msg(payload)
+
+    assert frames == [bytes([RESP_CODE_ERR, ERR_CODE_UNSUPPORTED_CMD])]
     bridge.send_channel_message.assert_not_awaited()
 
 

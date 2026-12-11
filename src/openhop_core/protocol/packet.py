@@ -123,6 +123,7 @@ class Packet:
         "_recv_region_captured",
         "_recv_region_key",
         "_recv_region_unscoped",
+        "_recv_region_entry",
     )
 
     def __init__(self):
@@ -172,6 +173,7 @@ class Packet:
         self._recv_region_captured: bool = False
         self._recv_region_key: Optional[bytes] = None
         self._recv_region_unscoped: bool = False
+        self._recv_region_entry = None  # RegionEntry, set by capture_recv_region
 
     def get_route_type(self) -> int:
         """
@@ -492,6 +494,7 @@ class Packet:
         self._recv_region_captured = False
         self._recv_region_key = None
         self._recv_region_unscoped = False
+        self._recv_region_entry = None
         self._flood_scope_applied = False
         self._path_hash_mode_applied = False
 

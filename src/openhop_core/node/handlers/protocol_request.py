@@ -12,8 +12,9 @@ from openhop_core.protocol import PacketBuilder
 from openhop_core.protocol.constants import MAX_PATH_SIZE, PAYLOAD_TYPE_REQ, PAYLOAD_TYPE_RESPONSE
 from openhop_core.protocol.crypto import CryptoUtils
 from openhop_core.protocol.packet_utils import PathUtils
-from openhop_core.protocol.region_map import apply_reply_scope
+from openhop_core.protocol.region_map import prepare_flood_reply
 
+from ...util.callbacks import accepts_keyword
 from .result import HandlerResult
 
 # Request type codes (matching C++ implementation)
@@ -23,6 +24,8 @@ REQ_TYPE_GET_TELEMETRY_DATA = 0x03
 REQ_TYPE_GET_ACCESS_LIST = 0x05
 REQ_TYPE_GET_NEIGHBOURS = 0x06
 REQ_TYPE_GET_OWNER_INFO = 0x07  # Variable-length: tag(4) + "version\nname\nowner"
+REQ_TYPE_SUBSCRIBE = 0x08  # Telemetry delta push subscription (sensor; repeater since 1.19)
+REQ_TYPE_UNSUBSCRIBE = 0x09
 
 # Response delay (matching C++ SERVER_RESPONSE_DELAY)
 SERVER_RESPONSE_DELAY_MS = 500
@@ -50,6 +53,8 @@ class ProtocolRequestHandler:
         get_clients_fn: Optional[Callable] = None,
         request_handlers: Optional[dict] = None,
         log_fn: Optional[Callable] = None,
+        replay_mode: str = "repeater",
+        on_request_accepted: Optional[Callable] = None,
     ):
         """
         Initialize protocol request handler.
@@ -60,13 +65,32 @@ class ProtocolRequestHandler:
             get_client_fn: Optional function to get client info by hash
             request_handlers: Dict mapping request type codes to handler functions
             log_fn: Optional logging function
+            replay_mode: ``"repeater"`` (simple_repeater) or ``"room"``
+                (simple_room_server). Both keep a REQ-only watermark,
+                ``client.last_req_timestamp`` (MeshCore 1.19), separate from the
+                login/text ``last_timestamp``. A repeater accepts a strictly
+                newer timestamp and advances the watermark only after a request
+                that produced a reply. A room accepts an equal or newer one and
+                advances it, with ``last_activity``, before dispatch, whether or
+                not a reply follows.
+            on_request_accepted: Optional ``fn(client, timestamp)`` run when a
+                room request passes the replay check, before dispatch (firmware
+                resets the client's push state there).
+
+        A request handler that declares a ``packet`` parameter is called with
+        the received packet as ``packet=``, so it can read the receive scope
+        recorded by ``capture_recv_region`` (``_recv_region_entry``).
         """
+        if replay_mode not in ("repeater", "room"):
+            raise ValueError(f"unknown replay_mode {replay_mode!r}")
         self.local_identity = local_identity
         self.contacts = contacts
         self.get_client_fn = get_client_fn
         self.get_clients_fn = get_clients_fn
         self.request_handlers = request_handlers or {}
         self.log = log_fn if log_fn else lambda msg: None
+        self.replay_mode = replay_mode
+        self.on_request_accepted = on_request_accepted
 
     async def __call__(self, packet) -> HandlerResult:
         """
@@ -155,27 +179,46 @@ class ProtocolRequestHandler:
 
             self.log(f"REQ type=0x{req_type:02X}, timestamp={timestamp}")
 
-            # Replay protection (simple_repeater onPeerDataRecv PAYLOAD_TYPE_REQ):
-            # accept only a strictly newer timestamp than the last accepted request
-            # from this authenticated client, so a captured admin REQ cannot be
-            # replayed. Enforced here in the core handler, not left to app code.
-            last_ts = self._get_last_req_ts(client)
-            if timestamp <= last_ts:
+            # Replay protection (onPeerDataRecv PAYLOAD_TYPE_REQ), on the REQ-only
+            # watermark, so a captured REQ cannot be replayed. Enforced here in
+            # the core handler, not left to app code.
+            field = self._watermark_field(client)
+            if field is None:
+                # Nowhere to keep a replay watermark: refuse rather than answer
+                # without replay protection.
+                self.log(f"REQ from 0x{src_hash:02X} refused: client cannot hold a watermark")
+                return HandlerResult.consumed()
+            last_ts = self._get_last_req_ts(client, field)
+            is_room = self.replay_mode == "room"
+            if timestamp < last_ts or (not is_room and timestamp == last_ts):
                 self.log(
                     f"Possible REQ replay from 0x{src_hash:02X}: "
-                    f"timestamp={timestamp} <= last={last_ts}"
+                    f"timestamp={timestamp}, last={last_ts}"
                 )
                 return HandlerResult.consumed()
 
-            # Handle request
-            response_data = await self._handle_request(client, timestamp, req_type, req_data)
+            if is_room:
+                # simple_room_server: the watermark and activity move before the
+                # request is handled, and stay moved if it yields no reply.
+                self._advance_client_watermark(client, timestamp, field)
+                if self.on_request_accepted is not None:
+                    try:
+                        self.on_request_accepted(client, timestamp)
+                    except Exception as hook_err:
+                        self.log(f"on_request_accepted failed: {hook_err}")
 
-            # Firmware advances last_timestamp only after a valid command (reply_len > 0):
-            # an unhandled/invalid request must not move the replay watermark.
+            # Handle request
+            response_data = await self._handle_request(
+                client, timestamp, req_type, req_data, packet=packet
+            )
+
+            # simple_repeater advances the watermark only after a valid command
+            # (reply_len > 0): an unhandled request must not move it.
             if not response_data:
                 return HandlerResult.consumed()
 
-            self._advance_client_watermark(client, timestamp)
+            if not is_room:
+                self._advance_client_watermark(client, timestamp, field)
             return HandlerResult.consumed(
                 self._build_response(packet, client, response_data, shared_secret)
             )
@@ -231,31 +274,65 @@ class ProtocolRequestHandler:
 
         return None
 
-    def _get_last_req_ts(self, client) -> int:
-        """Last accepted REQ timestamp for this client (0 if none).
+    @staticmethod
+    def _watermark_field(client) -> Optional[str]:
+        """The writable attribute that holds ``client``'s REQ watermark, or None.
 
-        Reads the client's own ``last_timestamp`` (firmware
-        ``client->last_timestamp``) so REQ shares the login/ACL replay watermark.
+        MeshCore 1.19 keeps it apart from the login/text watermark
+        (``ClientInfo::last_req_timestamp``): zero for a new or reloaded entry,
+        and untouched by a later login. A client without that field gets it at
+        zero, as a new firmware slot does. One that cannot take it (a
+        ``__slots__`` class, a read-only property) keeps the shared pre-1.19
+        ``last_timestamp``. The same field is read and advanced, so a
+        watermark is never checked in one place and kept in another.
         """
-        ts = getattr(client, "last_timestamp", 0)
+        for name in ("last_req_timestamp", "last_timestamp"):
+            current = getattr(client, name, None)
+            try:
+                setattr(client, name, current if current is not None else 0)
+            except (AttributeError, TypeError):
+                continue
+            return name
+        return None
+
+    def _get_last_req_ts(self, client, field: Optional[str] = None) -> int:
+        """Last accepted REQ timestamp for this client (0 if none)."""
+        field = field or self._watermark_field(client)
+        ts = getattr(client, field, 0) if field else 0
         try:
             return int(ts) if ts is not None else 0
         except (TypeError, ValueError):
             return 0
 
-    def _advance_client_watermark(self, client, timestamp: int) -> None:
+    def _advance_client_watermark(
+        self, client, timestamp: int, field: Optional[str] = None
+    ) -> None:
         """Advance the replay watermark (and last_activity) after a valid REQ."""
-        try:
+        field = field or self._watermark_field(client)
+        if field is not None:
             # Monotonic: the watermark must never move backwards, even if
             # another accepted request advanced it between our replay check
             # and this write.
-            client.last_timestamp = max(self._get_last_req_ts(client), timestamp)
+            watermark = max(self._get_last_req_ts(client, field), timestamp)
+            try:
+                setattr(client, field, watermark)
+            except (AttributeError, TypeError):
+                pass
+        try:
             if hasattr(client, "last_activity"):
                 client.last_activity = int(time.time())
-        except Exception:
+        except (AttributeError, TypeError):
             pass
 
-    async def _handle_request(self, client, timestamp: int, req_type: int, req_data: bytes):
+    @staticmethod
+    def _wants_packet(handler) -> bool:
+        # Opted in only when ``packet`` is a keyword beyond (client, timestamp,
+        # data): a legacy handler naming its data argument "packet" is not.
+        return accepts_keyword(handler, "packet", positional=3)
+
+    async def _handle_request(
+        self, client, timestamp: int, req_type: int, req_data: bytes, packet=None
+    ):
         """
         Handle request and generate response.
 
@@ -274,10 +351,17 @@ class ProtocolRequestHandler:
         # Check if we have a handler for this request type
         if req_type in self.request_handlers:
             handler = self.request_handlers[req_type]
-            payload = handler(client, timestamp, req_data)
-            if payload is not None:
-                response.extend(payload)
-                return bytes(response)
+            if self._wants_packet(handler):
+                payload = handler(client, timestamp, req_data, packet=packet)
+            else:
+                payload = handler(client, timestamp, req_data)
+            if payload is None:
+                # A registered handler's "no reply" is final: it must not fall
+                # through to a default (simple_room_server answers KEEP_ALIVE
+                # with an ACK of its own, never a RESPONSE).
+                return None
+            response.extend(payload)
+            return bytes(response)
 
         # Default handlers
         if req_type == REQ_TYPE_KEEP_ALIVE:
@@ -332,22 +416,7 @@ class ProtocolRequestHandler:
                     extra=response_data,
                     path_len_encoded=path_len_encoded_arg,
                 )
-                hash_size = (
-                    PathUtils.get_path_hash_size(path_len_byte)
-                    if PathUtils.is_valid_path_len(path_len_byte)
-                    else 1
-                )
-                # mark_applied: without it the dispatcher's node-default
-                # path_hash_mode (_apply_default_path_hash_mode, called from
-                # send_packet) overwrites this mirror on the way out, and the
-                # reply accumulates at the node's own width instead of the
-                # request's — which is what firmware's sendFloodReply(...,
-                # packet->getPathHashSize()) exists to avoid.
-                reply_packet.apply_path_hash_mode(hash_size - 1, mark_applied=True)
-                # Scope the flood PATH-return to the region the REQ arrived
-                # under: TRANSPORT_FLOOD with the code re-hashed over this
-                # reply's payload, or plain when the request was unscoped/direct.
-                apply_reply_scope(reply_packet, original_packet)
+                prepare_flood_reply(reply_packet, original_packet)
                 self.log(f"PATH (path-return) built for 0x{client_hash:02X} via FLOOD")
                 return reply_packet
 
@@ -376,28 +445,8 @@ class ProtocolRequestHandler:
             if path_bytes is not None and path_len_encoded is not None:
                 reply_packet.set_path(path_bytes, path_len_encoded)
             if route_type == "flood":
-                # Same sendFloodReply call as the PATH-return above, same third
-                # argument: accumulate at the REQ's hash width, not this node's
-                # own preference. A DIRECT request that reached us has had its
-                # hops consumed, but removeSelfFromPath only decrements the
-                # count — path_len bits 6-7 still carry the width it was routed
-                # at. Only the flood branch: the direct branch's path_len comes
-                # from the client's out_path above and must not be stamped over.
-                in_path_len = getattr(original_packet, "path_len", 0) or 0
-                in_hash_size = (
-                    PathUtils.get_path_hash_size(in_path_len)
-                    if PathUtils.is_valid_path_len(in_path_len)
-                    else 1
-                )
-                reply_packet.apply_path_hash_mode(in_hash_size - 1, mark_applied=True)
-                # No out_path, so this RESPONSE floods via sendFloodReply.
-                # chooseReplyScope: an unscoped-flood request is mirrored plain
-                # and marked final here. A DIRECT or unresolved request is
-                # REPLY_SCOPE_DEFAULT, which is left to the send layer -- as is
-                # a node with no RegionMap at all, where this is simply inert.
-                # Either way the ordinary precedence supplies the key
-                # (BaseChatMesh sendFloodScoped).
-                apply_reply_scope(reply_packet, original_packet)
+                # A direct request keeps its hash width after its hops are removed.
+                prepare_flood_reply(reply_packet, original_packet)
 
             self.log(f"RESPONSE built for 0x{client_hash:02X} via {route_type.upper()}")
             return reply_packet

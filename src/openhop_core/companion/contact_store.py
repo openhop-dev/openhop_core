@@ -96,8 +96,21 @@ class ContactStore:
     # Companion radio CRUD operations
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def is_empty_key(public_key) -> bool:
+        """An all-zero public key: firmware's empty contact slot.
+
+        MeshCore 1.19 skips such slots in every lookup (ContactInfo::isEmptySlot):
+        the all-zero point yields an all-zero shared secret for any private key,
+        so a contact with it would match hash 0x00 as a null-key peer. A keyed
+        store has no empty slots, so it refuses the key outright.
+        """
+        return not any(bytes(public_key or b""))
+
     def add(self, contact: Contact) -> bool:
-        """Add a new contact. Returns False if store is full or key already exists."""
+        """Add a new contact. Returns False if store is full, or the key is all zero."""
+        if self.is_empty_key(contact.public_key):
+            return False
         if contact.public_key in self._contacts:
             return self.update(contact)
         if len(self._contacts) >= self._max_contacts:
@@ -114,6 +127,8 @@ class ContactStore:
         Returns:
             (success, overwritten_pubkey_or_None)
         """
+        if self.is_empty_key(contact.public_key):
+            return False, None
         if contact.public_key in self._contacts:
             return self.update(contact), None
         if len(self._contacts) >= self._max_contacts:
@@ -148,8 +163,11 @@ class ContactStore:
         is capped at MAX_ANON_CONTACTS, reusing the oldest transient slot (by
         lastmod) when full. Real contacts are never evicted.
 
-        Returns True on success, False only if the call is somehow misused.
+        Returns True on success, False for an all-zero key (an empty slot) or
+        if the call is somehow misused.
         """
+        if self.is_empty_key(contact.public_key):
+            return False
         if contact.public_key in self._contacts:
             return self.update(contact)
         anon_keys = [k for k, c in self._contacts.items() if c.adv_type == ADV_TYPE_NONE]
@@ -228,6 +246,8 @@ class ContactStore:
         for contact in contacts:
             if len(self._contacts) >= self._max_contacts:
                 break
+            if self.is_empty_key(contact.public_key):
+                continue  # a stored empty slot from before 1.19 parity
             self._contacts[contact.public_key] = contact
             self._proxies[contact.public_key] = ContactProxy(contact)
 
@@ -249,6 +269,8 @@ class ContactStore:
             pub_key = rec["public_key"]
             if isinstance(pub_key, str):
                 pub_key = bytes.fromhex(pub_key)
+            if self.is_empty_key(pub_key):
+                continue  # a stored empty slot from before 1.19 parity
 
             out_path = rec.get("out_path", b"")
             if isinstance(out_path, str):

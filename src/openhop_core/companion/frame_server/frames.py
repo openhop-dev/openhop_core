@@ -14,6 +14,19 @@ from ..constants import (
 from ..models import Contact
 
 
+def _cut_utf8(data: bytes, limit: int) -> bytes:
+    """``data`` cut to ``limit`` bytes without splitting a UTF-8 character."""
+    cut = data[:limit]
+    j = len(cut) - 1
+    while j >= 0 and cut[j] & 0xC0 == 0x80:
+        j -= 1
+    if j >= 0 and cut[j] >= 0xC0:
+        need = 2 if cut[j] < 0xE0 else 3 if cut[j] < 0xF0 else 4
+        if len(cut) - j < need:
+            cut = cut[:j]
+    return cut
+
+
 def _encode_contact_fields(contact: Contact) -> bytes:
     """Encode the contact body shared by RESP_CODE_CONTACT and
     PUSH_CODE_NEW_ADVERT frames: pubkey(32) + adv_type + flags + out_path_len
@@ -32,7 +45,10 @@ def _encode_contact_fields(contact: Contact) -> bytes:
         contact.name.encode("utf-8", errors="replace")
         if isinstance(contact.name, str)
         else (contact.name if isinstance(contact.name, bytes) else b"")
-    )[:CONTACT_NAME_SIZE].ljust(CONTACT_NAME_SIZE, b"\x00")
+    )
+    # Firmware's name field is a C string: at most 31 bytes and a NUL. Cut on a
+    # character boundary so a multi-byte character is never split.
+    nb = _cut_utf8(nb, CONTACT_NAME_SIZE - 1).ljust(CONTACT_NAME_SIZE, b"\x00")
     opl_byte = OUT_PATH_UNKNOWN if contact.out_path_len < 0 else min(contact.out_path_len, 255)
     return (
         pubkey_b

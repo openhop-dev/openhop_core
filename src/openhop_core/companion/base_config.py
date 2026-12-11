@@ -235,9 +235,12 @@ class _DeviceConfigMixin:
         self.prefs.ble_pin = int(pin) & 0xFFFFFFFF
         self._save_prefs()
 
-    def set_tz_offset(self, hours: int) -> None:
-        """Persist the local-time offset from UTC, in hours (CLI ``tz.offset``)."""
-        self.prefs.tz_offset = int(hours)
+    def set_tz_offset(self, hours: float) -> None:
+        """Persist the local-time offset from UTC, in hours (CLI ``tz.offset``).
+
+        A float since MeshCore 1.19, for half- and quarter-hour zones.
+        """
+        self.prefs.tz_offset = float(hours)
         self._save_prefs()
 
     def get_cad_enabled(self) -> Optional[bool]:

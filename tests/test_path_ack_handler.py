@@ -428,7 +428,7 @@ async def test_companion_tracked_ack_end_to_end_confirms_and_suppresses():
     handler = comp.node.dispatcher._get_handler(PAYLOAD_TYPE_ACK)
     await handler(packet)
 
-    assert ack_crc not in comp._pending_ack_crcs, "pending entry must be cleared"
+    assert ack_crc not in comp._pending_acks, "pending entry must be cleared"
     assert confirmed == [ack_crc], "send_confirmed must fire for the tracked CRC"
     assert (
         packet.is_marked_do_not_retransmit() is True
