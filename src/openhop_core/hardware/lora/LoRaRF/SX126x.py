@@ -1060,7 +1060,6 @@ class SX126x(BaseLoRa):
         if self._txen != -1:
             self._txState = _get_output(self._txen).read()
             _get_output(self._txen).write(False)
-        self._fixLoRaBw500(self._bw)
 
     def endPacket(self, timeout: int = TX_SINGLE) -> bool:
         # skip to enter TX mode when previous TX operation incomplete
@@ -1401,6 +1400,8 @@ class SX126x(BaseLoRa):
         self._writeBytes(0xC1, (), 0)
 
     def setTx(self, timeout: int):
+        # SX1261/2 datasheet section 15.1: apply before every packet transmission.
+        self._fixLoRaBw500(self._bw)
         buf = ((timeout >> 16) & 0xFF, (timeout >> 8) & 0xFF, timeout & 0xFF)
         self._writeBytes(0x83, buf, 3)
 
@@ -1656,7 +1657,8 @@ class SX126x(BaseLoRa):
         packetType = self.getPakcetType()
         buf = self.readRegister(self.REG_TX_MODULATION, 1)
         value = buf[0] | 0x04
-        if packetType == self.LORA_MODEM and bw == self.BW_500000:
+        # setLoRaModulation selects 500 kHz for bandwidths >= 375000 Hz.
+        if packetType == self.LORA_MODEM and bw >= 375000:
             value = buf[0] & 0xFB
         self.writeRegister(self.REG_TX_MODULATION, (value,), 1)
 

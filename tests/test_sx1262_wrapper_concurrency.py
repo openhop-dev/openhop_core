@@ -657,6 +657,34 @@ class TestRxTxLocking:
 class TestTransmissionLifecycle:
     """End-to-end and component-level transmission correctness."""
 
+    async def test_send_applies_bw500_workaround_before_set_tx(self, radio, mock_lora):
+        from openhop_core.hardware.lora.LoRaRF.SX126x import SX126x
+
+        _make_tx_succeed(radio, mock_lora)
+        register = [0xAD]
+        transmitted = []
+        mock_lora._bw = 500000
+        mock_lora.REG_TX_MODULATION = 0x0889
+        mock_lora.getPakcetType.return_value = SX126x.LORA_MODEM
+        mock_lora.readRegister.return_value = register
+
+        def write_register(address, data, length):
+            assert (address, length) == (0x0889, 1)
+            register[0] = data[0]
+
+        def write_command(opcode, data, length):
+            if opcode == 0x83:
+                transmitted.append(register[0])
+
+        mock_lora.writeRegister.side_effect = write_register
+        mock_lora._writeBytes.side_effect = write_command
+        mock_lora._fixLoRaBw500 = SX126x._fixLoRaBw500.__get__(mock_lora, SX126x)
+        mock_lora.setTx = SX126x.setTx.__get__(mock_lora, SX126x)
+
+        await radio.send(b"payload")
+
+        assert transmitted == [0xA9]
+
     async def test_happy_path_returns_metadata_dict(self, radio, mock_lora):
         _make_tx_succeed(radio, mock_lora)
         result = await radio.send(b"hello world")
