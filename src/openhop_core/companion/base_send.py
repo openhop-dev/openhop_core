@@ -1331,9 +1331,10 @@ class _SendOpsMixin:
         downstream can tell that apart from a legitimate decision, so it is
         caught here, where the builder's contract lives.
 
-        ``_path_hash_mode_applied`` is checked for the same reason: it also
-        suppresses the dispatcher, and ``Packet.read_from`` clears both together
-        as one frame's worth of decisions.
+        ``_path_hash_mode_applied`` also suppresses the dispatcher. The companion
+        sets it only on originated floods whose width it has applied, so an
+        unset marker cannot establish freshness. ``Packet.read_from`` clears
+        both marks when reading a new frame.
 
         Every builder in this module constructs through ``PacketBuilder``, so
         this can only be tripped by a future edit to this file -- a programming

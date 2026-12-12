@@ -141,8 +141,8 @@ class TestApplyPathHashMode:
         assert pkt.get_path_hash_size() == 2
         assert pkt.get_path_hash_count() == 0
 
-    def test_skips_nonzero_hops(self):
-        """Floods with existing hops keep their path encoding."""
+    def test_packet_path_hash_mode_skips_nonzero_hops(self):
+        """Packet.apply_path_hash_mode preserves the width of existing hops."""
         bridge = _make_bridge(path_hash_mode=2)
         pkt = Packet()
         pkt.header = (PAYLOAD_TYPE_GRP_DATA << 2) | ROUTE_TYPE_FLOOD
@@ -223,10 +223,11 @@ class TestApplyPathHashMode:
         bridge = _make_bridge(path_hash_mode=2)
         pkt = Packet()
         pkt.header = (PAYLOAD_TYPE_GRP_DATA << 2) | route
+        pkt.path_len = 0x40
 
         bridge._apply_path_hash_mode(pkt)
 
-        assert pkt.path_len == 0x00
+        assert pkt.path_len == 0x40
         assert not getattr(pkt, "_path_hash_mode_applied", False)
 
 
@@ -272,8 +273,16 @@ class TestOriginatedPathHashMode:
         assert not getattr(pkt, "_path_hash_mode_applied", False)
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("path_len, path", [(0x00, b""), (0x41, b"\xaa\xbb")])
-    async def test_direct_text(self, bridge_and_packets, path_len, path):
+    @pytest.mark.parametrize(
+        "out_path_len, path, route, path_len",
+        [
+            (-1, b"", ROUTE_TYPE_FLOOD, 0x80),
+            (0x00, b"", ROUTE_TYPE_DIRECT, 0x00),
+            (0x41, b"\xaa\xbb", ROUTE_TYPE_DIRECT, 0x41),
+        ],
+        ids=["unknown-path", "zero-hop-direct", "stored-two-byte-path"],
+    )
+    async def test_text_path_width(self, bridge_and_packets, out_path_len, path, route, path_len):
         bridge, sent = bridge_and_packets
         pub_key = LocalIdentity().get_public_key()
         assert bridge.contacts.add(
@@ -281,7 +290,7 @@ class TestOriginatedPathHashMode:
                 public_key=pub_key,
                 name="Recipient",
                 adv_type=ADV_TYPE_CHAT,
-                out_path_len=path_len,
+                out_path_len=out_path_len,
                 out_path=path,
             )
         )
@@ -289,11 +298,53 @@ class TestOriginatedPathHashMode:
         result = await bridge.send_text_message(pub_key, "hello", wait_for_ack=False)
 
         assert result.success
+        assert result.is_flood is (route == ROUTE_TYPE_FLOOD)
         (pkt,) = sent
-        assert pkt.get_route_type() == ROUTE_TYPE_DIRECT
+        assert pkt.get_route_type() == route
         assert pkt.path_len == path_len
         assert bytes(pkt.path) == path
-        assert not getattr(pkt, "_path_hash_mode_applied", False)
+        assert pkt._path_hash_mode_applied is result.is_flood
+
+    @pytest.mark.asyncio
+    async def test_forced_flood_retry_uses_configured_width(self, bridge_and_packets):
+        bridge, sent = bridge_and_packets
+        pub_key = LocalIdentity().get_public_key()
+        assert bridge.contacts.add(
+            Contact(
+                public_key=pub_key,
+                name="Repeater",
+                adv_type=ADV_TYPE_REPEATER,
+                out_path_len=0x41,
+                out_path=b"\xaa\xbb",
+            )
+        )
+        proxy = bridge.contacts.get_proxy_by_key(pub_key)
+
+        def build_packet():
+            return PacketBuilder.create_protocol_request(proxy, bridge._identity, protocol_code=1)
+
+        responses = iter([{"timeout": True}, {"success": True}])
+
+        async def wait_for_response(_timeout):
+            return next(responses)
+
+        result = await bridge._finish_started_request(
+            build_packet,
+            wait_for_response,
+            proxy,
+            first_timeout_s=0.001,
+            deadline=None,
+            log_label="REQ",
+            cleanup=None,
+            response_tag_registered=None,
+        )
+
+        assert result["success"]
+        (pkt,) = sent
+        assert pkt.get_route_type() == ROUTE_TYPE_FLOOD
+        assert pkt.path_len == 0x80
+        assert pkt._path_hash_mode_applied
+        assert proxy.out_path_len == 0x41
 
 
 # ---------------------------------------------------------------------------
