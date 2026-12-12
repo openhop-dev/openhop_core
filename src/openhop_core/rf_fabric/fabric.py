@@ -294,8 +294,6 @@ class RFFabric:
         if callback is not None:
             try:
                 deliver_rx_packet(callback, data, rssi, snr)
-            except TypeError:
-                raise
             except Exception:
                 logger.exception("RFFabric legacy RX callback failed")
 

@@ -60,11 +60,18 @@ def test_a_typeerror_inside_the_callback_is_not_a_second_delivery():
     assert calls == [b"x"]
 
 
-def test_data_only_delivery_logs_once_per_callback(caplog):
+def test_data_only_delivery_logs_once_per_callback(caplog, reset_rx_fallback_logs):
     logger_name = deliver_rx_packet.__module__
     caplog.set_level(logging.DEBUG, logger=logger_name)
     received = []
-    callbacks = [received.append, lambda data: received.append(data)]
+
+    class CallbackWithoutWeakref:
+        __slots__ = ()
+
+        def __call__(self, data):
+            received.append(data)
+
+    callbacks = [CallbackWithoutWeakref(), lambda data: received.append(data)]
 
     for callback in callbacks:
         deliver_rx_packet(callback, b"first", -90, 2.0)

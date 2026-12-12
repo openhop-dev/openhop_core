@@ -2,6 +2,7 @@
 
 import inspect
 import logging
+from collections import deque
 from threading import Lock
 from typing import Callable, Optional, Union
 from weakref import WeakValueDictionary
@@ -10,7 +11,7 @@ RxCallback = Union[Callable[[bytes], None], Callable[[bytes, int, float], None]]
 
 logger = logging.getLogger(__name__)
 _logged_fallbacks: WeakValueDictionary[int, Callable[..., None]] = WeakValueDictionary()
-_logged_without_weakref: dict[int, Callable[..., None]] = {}
+_logged_without_weakref: deque[int] = deque(maxlen=128)
 _fallback_lock = Lock()
 
 
@@ -25,9 +26,8 @@ def _log_data_only_callback(callback: Callable[..., None]) -> None:
         try:
             _logged_fallbacks[key] = callback
         except TypeError:
-            # Some callable objects cannot be weakly referenced. Keep those alive
-            # so their IDs cannot be reused by another callback.
-            _logged_without_weakref[key] = callback
+            # Remember only recent IDs so these callbacks can still be collected.
+            _logged_without_weakref.append(key)
 
     logger.debug("Delivering RX packets without RSSI/SNR to callback %r", callback)
 

@@ -17,19 +17,13 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, Dict, Optional, Union
+from typing import Any, Dict, Optional
 
 import serial
 
 from ..protocol.packet_utils import PacketTimingUtils
 from .base import LoRaRadio
-from .rx_delivery import deliver_rx_packet
-
-# RX callback: (data) for backward compat, or (data, rssi, snr) for per-packet metrics
-RxCallback = Union[
-    Callable[[bytes], None],
-    Callable[[bytes, Optional[int], Optional[float]], None],
-]
+from .rx_delivery import RxCallback, deliver_rx_packet
 
 
 def _invoke_rx_callback(
