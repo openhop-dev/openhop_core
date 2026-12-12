@@ -10,6 +10,7 @@ import logging
 from typing import Any, Callable, Optional, Sequence, Tuple, Union
 
 from ..hardware.base import LoRaRadio
+from ..hardware.rx_delivery import deliver_rx_packet
 from .fabric import RFFabric
 
 logger = logging.getLogger("FabricRadio")
@@ -167,12 +168,8 @@ class FabricRadio(LoRaRadio):
         snr: Optional[float] = None,
     ) -> None:
         cb = self.rx_callback
-        if cb is None:
-            return
-        try:
-            cb(data, rssi, snr)
-        except TypeError:
-            cb(data)
+        if cb is not None:
+            deliver_rx_packet(cb, data, rssi, snr)
 
     def __getattr__(self, name: str) -> Any:
         """Pass radio settings (spreading_factor, bandwidth, …) through."""

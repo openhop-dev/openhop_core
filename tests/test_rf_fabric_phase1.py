@@ -196,6 +196,29 @@ class TestFabricRadioDispatcherPath:
         assert len(handled) == 1
 
 
+@pytest.mark.parametrize("via_adapter", [False, True], ids=["fabric", "fabric-radio"])
+def test_legacy_callback_typeerror_propagates_without_retry(via_adapter):
+    physical = _MockRadio()
+    calls = []
+
+    def callback(data, rssi=None, snr=None):
+        calls.append((data, rssi, snr))
+        raise TypeError("bug inside the callback")
+
+    if via_adapter:
+        FabricRadio(radio=physical).set_rx_callback(callback)
+    else:
+        fabric = RFFabric()
+        fabric.register_radio(physical)
+        fabric.set_legacy_rx_callback(callback)
+        fabric.arm()
+
+    with pytest.raises(TypeError, match="inside the callback"):
+        physical.inject(b"raw", rssi=-60, snr=9.0)
+
+    assert calls == [(b"raw", -60, 9.0)]
+
+
 class TestSX1262MultiInstance:
     @pytest.fixture(autouse=True)
     def _reset_registry(self):

@@ -1,6 +1,7 @@
 """Each received frame reaches the RX callback with its own RSSI/SNR."""
 
 import asyncio
+import logging
 import struct
 
 import pytest
@@ -57,3 +58,19 @@ def test_a_typeerror_inside_the_callback_is_not_a_second_delivery():
     with pytest.raises(TypeError, match="inside the callback"):
         deliver_rx_packet(callback, b"x", -90, 2.0)
     assert calls == [b"x"]
+
+
+def test_data_only_delivery_logs_once_per_callback(caplog):
+    logger_name = deliver_rx_packet.__module__
+    caplog.set_level(logging.DEBUG, logger=logger_name)
+    received = []
+    callbacks = [received.append, lambda data: received.append(data)]
+
+    for callback in callbacks:
+        deliver_rx_packet(callback, b"first", -90, 2.0)
+        deliver_rx_packet(callback, b"second", -91, 3.0)
+
+    assert received == [b"first", b"second"] * len(callbacks)
+    records = [record for record in caplog.records if record.name == logger_name]
+    assert [record.args[0] for record in records] == callbacks
+    assert all("without RSSI/SNR" in record.message for record in records)

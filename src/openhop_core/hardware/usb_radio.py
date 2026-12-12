@@ -35,7 +35,7 @@ import random
 import struct
 import threading
 import time
-from typing import Callable, Optional
+from typing import Optional
 
 import serial
 from serial.tools import list_ports
@@ -81,7 +81,7 @@ from .protocol_constants import (
     build_frame,
     crc16_ccitt,
 )
-from .rx_delivery import deliver_rx_packet
+from .rx_delivery import RxCallback, deliver_rx_packet
 
 logger = logging.getLogger("USBLoRaRadio")
 
@@ -172,7 +172,7 @@ class USBLoRaRadio(_RadioBase, FrameRfControls):
         self._noise_floor: float = -99.0
 
         # RX callback — set by Dispatcher via set_rx_callback()
-        self.rx_callback: Optional[Callable[[bytes], None]] = None
+        self.rx_callback: Optional[RxCallback] = None
 
         # Response synchronization (command → response matching)
         self._response_events: dict[int, asyncio.Event] = {}
@@ -431,7 +431,7 @@ class USBLoRaRadio(_RadioBase, FrameRfControls):
         """Set the event loop used for callbacks and live configuration pushes."""
         self._event_loop = loop
 
-    def set_rx_callback(self, callback: Callable[[bytes], None]):
+    def set_rx_callback(self, callback: Optional[RxCallback]) -> None:
         """Set RX callback — called by Dispatcher to register _on_packet_received."""
         self.rx_callback = callback
         logger.info("RX callback registered")

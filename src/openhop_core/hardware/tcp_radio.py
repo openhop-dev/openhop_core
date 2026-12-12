@@ -37,7 +37,7 @@ import socket
 import struct
 import threading
 import time
-from typing import Callable, Optional
+from typing import Optional
 
 from .frame_rf_frontend import FrameRfControls
 from .protocol_constants import (
@@ -74,7 +74,7 @@ from .protocol_constants import (
     build_frame,
     crc16_ccitt,
 )
-from .rx_delivery import deliver_rx_packet
+from .rx_delivery import RxCallback, deliver_rx_packet
 
 logger = logging.getLogger("TCPLoRaRadio")
 
@@ -180,7 +180,7 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
         self._noise_floor: float = -99.0
 
         # RX callback
-        self.rx_callback: Optional[Callable[[bytes], None]] = None
+        self.rx_callback: Optional[RxCallback] = None
 
         # Response synchronization
         self._response_events: dict[int, asyncio.Event] = {}
@@ -418,7 +418,7 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
         # Called by repeater.main so radio can schedule live config pushes.
         self._event_loop = loop
 
-    def set_rx_callback(self, callback: Callable[[bytes], None]):
+    def set_rx_callback(self, callback: Optional[RxCallback]) -> None:
         """Set RX callback — called by Dispatcher."""
         self.rx_callback = callback
         logger.info("RX callback registered")

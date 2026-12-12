@@ -1519,6 +1519,25 @@ class TestEventLoop:
         assert len(received) == 1
         assert received[0] == (b"test", -80, 4.0)
 
+    def test_dispatch_varargs_callback_on_event_loop(self):
+        modem = KissModemWrapper(port="/dev/null", auto_configure=False)
+        loop = MagicMock()
+        modem.set_event_loop(loop)
+        received = []
+
+        def callback(*args):
+            received.append(args)
+
+        modem.set_rx_callback(callback)
+        modem._dispatch_rx_callback(b"test", -80, 4.0)
+
+        assert received == []
+        loop.call_soon_threadsafe.assert_called_once()
+        scheduled_callback, *args = loop.call_soon_threadsafe.call_args.args
+        scheduled_callback(*args)
+
+        assert received == [(b"test", -80, 4.0)]
+
 
 class TestRadioConfigCompatibility:
     """Test radio config key compatibility"""

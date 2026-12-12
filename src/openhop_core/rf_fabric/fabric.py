@@ -12,6 +12,7 @@ import logging
 from collections import OrderedDict
 from typing import Any, Awaitable, Callable, Optional, Union
 
+from ..hardware.rx_delivery import deliver_rx_packet
 from .models import RadioReception, RFIngress
 
 logger = logging.getLogger("RFFabric")
@@ -289,14 +290,12 @@ class RFFabric:
             except Exception:
                 logger.exception("RFFabric ingress callback failed")
 
-        if self._legacy_rx_callback is not None:
+        callback = self._legacy_rx_callback
+        if callback is not None:
             try:
-                self._legacy_rx_callback(data, rssi, snr)
+                deliver_rx_packet(callback, data, rssi, snr)
             except TypeError:
-                try:
-                    self._legacy_rx_callback(data)  # type: ignore[misc,call-arg]
-                except Exception:
-                    logger.exception("RFFabric legacy RX callback failed")
+                raise
             except Exception:
                 logger.exception("RFFabric legacy RX callback failed")
 
