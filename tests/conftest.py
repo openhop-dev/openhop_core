@@ -5,6 +5,17 @@ import serial
 
 
 @pytest.fixture
+def reset_rx_fallback_logs():
+    from openhop_core.hardware import rx_delivery
+
+    rx_delivery._logged_fallbacks.clear()
+    rx_delivery._logged_without_weakref.clear()
+    yield
+    rx_delivery._logged_fallbacks.clear()
+    rx_delivery._logged_without_weakref.clear()
+
+
+@pytest.fixture
 def stalled_serial():
     """Model a USB device with cancellable reads and a timeout-aware write."""
     handles = []

@@ -12,9 +12,12 @@ Covers the production-safe foundation only:
 from __future__ import annotations
 
 import asyncio
+import logging
 from unittest.mock import MagicMock, patch
 
 import pytest
+
+from openhop_core.hardware import rx_delivery
 from openhop_core.node.dispatcher import Dispatcher
 from openhop_core.protocol import Packet
 from openhop_core.protocol.constants import PAYLOAD_TYPE_ADVERT
@@ -104,6 +107,28 @@ class TestRFFabricSingleRadio:
         assert ingresses[0].reception.radio_id == "sx0"
         assert ingresses[0].reception.rssi == -90
         assert legacies[0] == (payload, -90, 3.0)
+
+    def test_data_only_legacy_callback(self, caplog, reset_rx_fallback_logs):
+        physical = _MockRadio()
+        fabric = RFFabric()
+        fabric.register_radio(physical)
+        calls = []
+
+        def callback(data):
+            calls.append(data)
+
+        fabric.set_legacy_rx_callback(callback)
+        fabric.arm()
+        caplog.set_level(logging.DEBUG, logger=rx_delivery.__name__)
+
+        physical.inject(b"first", rssi=-60, snr=9.0)
+        physical.inject(b"second", rssi=-70, snr=8.0)
+
+        assert calls == [b"first", b"second"]
+        records = [record for record in caplog.records if record.name == rx_delivery.__name__]
+        assert len(records) == 1
+        assert records[0].levelno == logging.DEBUG
+        assert "without RSSI/SNR" in records[0].message
 
     def test_second_radio_registration_allowed_phase2(self):
         """Phase 2: N radios may register; duplicate ids still rejected."""
@@ -196,6 +221,33 @@ class TestFabricRadioDispatcherPath:
         assert len(handled) == 1
 
 
+@pytest.mark.parametrize("via_adapter", [False, True], ids=["fabric", "fabric-radio"])
+def test_legacy_callback_typeerror_logged_without_retry(via_adapter, caplog):
+    physical = _MockRadio()
+    calls = []
+
+    def callback(data, rssi=None, snr=None):
+        calls.append((data, rssi, snr))
+        raise TypeError("bug inside the callback")
+
+    if via_adapter:
+        FabricRadio(radio=physical).set_rx_callback(callback)
+    else:
+        fabric = RFFabric()
+        fabric.register_radio(physical)
+        fabric.set_legacy_rx_callback(callback)
+        fabric.arm()
+
+    physical.inject(b"raw", rssi=-60, snr=9.0)
+
+    assert calls == [(b"raw", -60, 9.0)]
+    records = [record for record in caplog.records if record.name == "RFFabric"]
+    assert len(records) == 1
+    assert records[0].message == "RFFabric legacy RX callback failed"
+    assert records[0].exc_info[0] is TypeError
+    assert str(records[0].exc_info[1]) == "bug inside the callback"
+
+
 class TestSX1262MultiInstance:
     @pytest.fixture(autouse=True)
     def _reset_registry(self):
@@ -230,9 +282,7 @@ class TestSX1262MultiInstance:
         r1._initialized = True  # pretend live
 
         def boom_cleanup():
-            raise AssertionError(
-                "first radio must not be cleaned up on second construct"
-            )
+            raise AssertionError("first radio must not be cleaned up on second construct")
 
         r1.cleanup = boom_cleanup  # type: ignore[method-assign]
 
@@ -321,9 +371,7 @@ class TestSX1262MultiInstance:
         mock_gpio.setup_output_pin.return_value = True
 
         with (
-            patch(
-                "openhop_core.hardware.sx1262_wrapper.SX126x", return_value=mock_lora
-            ),
+            patch("openhop_core.hardware.sx1262_wrapper.SX126x", return_value=mock_lora),
             patch(
                 "openhop_core.hardware.sx1262_wrapper.GPIOPinManager",
                 return_value=mock_gpio,

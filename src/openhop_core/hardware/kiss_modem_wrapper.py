@@ -9,7 +9,6 @@ Protocol spec (frame format, SetHardware sub-commands, Data + RxMeta ordering):
 """
 
 import asyncio
-import inspect
 import logging
 import os
 import random
@@ -18,18 +17,13 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, Dict, Optional, Union
+from typing import Any, Dict, Optional
 
 import serial
 
 from ..protocol.packet_utils import PacketTimingUtils
 from .base import LoRaRadio
-
-# RX callback: (data) for backward compat, or (data, rssi, snr) for per-packet metrics
-RxCallback = Union[
-    Callable[[bytes], None],
-    Callable[[bytes, Optional[int], Optional[float]], None],
-]
+from .rx_delivery import RxCallback, deliver_rx_packet
 
 
 def _invoke_rx_callback(
@@ -42,17 +36,8 @@ def _invoke_rx_callback(
 
     Tolerates ``None`` (a callback cleared between dispatch and invoke).
     """
-    if callback is None:
-        return
-    try:
-        sig = inspect.signature(callback)
-        nparams = len([p for p in sig.parameters if p != "self"])
-    except (ValueError, TypeError):
-        nparams = 1
-    if nparams >= 3:
-        callback(data, rssi, snr)
-    else:
-        callback(data)
+    if callback is not None:
+        deliver_rx_packet(callback, data, rssi, snr)
 
 
 # KISS Protocol Constants (shared with standard KISS)
