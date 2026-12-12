@@ -10,6 +10,7 @@ from openhop_core.companion import CompanionRadio
 from openhop_core.companion.constants import ADV_TYPE_CHAT
 from openhop_core.companion.models import Contact
 from openhop_core.companion.timing import estimate_airtime_ms
+from openhop_core.hardware.kiss_modem_wrapper import RESP_NOISE_FLOOR, KissModemWrapper
 from openhop_core.node.events import MeshEvents
 from openhop_core.node.handlers.login_response import (
     LOGIN_ADMIN_CODE_ADMIN,
@@ -567,6 +568,23 @@ class TestCompanionRadioStats:
 
         radio_stats = CompanionRadio(NoiseRadio(), LocalIdentity()).get_stats(1)
         assert radio_stats["noise_floor"] == -119.5
+
+    def test_get_stats_radio_uses_last_kiss_measurement(self, monkeypatch):
+        modem = KissModemWrapper(port="/dev/null", auto_configure=False)
+        companion = CompanionRadio(modem, LocalIdentity())
+        replies = iter((0, -112, 0))
+
+        def send_command(*args, **kwargs):
+            return RESP_NOISE_FLOOR, struct.pack("<h", next(replies))
+
+        monkeypatch.setattr(modem, "_send_command", send_command)
+
+        assert modem.get_noise_floor() is None
+        assert "noise_floor" not in companion.get_stats(1)
+        assert modem.get_noise_floor() == -112
+        assert companion.get_stats(1)["noise_floor"] == -112
+        assert modem.get_noise_floor() is None
+        assert companion.get_stats(1)["noise_floor"] == -112
 
     def test_get_stats_radio_omits_noise_floor_without_a_measurement(self):
         class NoNoiseYetRadio(MockRadio):
