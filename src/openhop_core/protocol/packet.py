@@ -265,7 +265,10 @@ class Packet:
     ) -> None:
         """Set path_len bits 6-7 from path_hash_mode for 0-hop packets (skip TRACE).
 
-        Used by companion, handlers and dispatcher so the rule lives in one place.
+        Callers apply the node preference only to self-originated floods.
+        As in firmware, zero-hop sends keep ``path_len`` at ``0x00`` and direct
+        sends with a stored path keep its encoded width.
+
         TRACE packets are excluded because the repeater's trace handler uses
         path/path_len for SNR values, not routing hashes.
 
@@ -277,12 +280,11 @@ class Packet:
                 it, for the same reason -- the width was decided by something
                 that outranks the node preference:
 
-                * the companion applying its own configured preference
+                * the companion applying its configured width to an originated flood
                   (``base_config._apply_path_hash_mode``);
                 * a server handler mirroring the width of the request it is
                   answering, which is what firmware's ``sendFloodReply(...,
-                  packet->getPathHashSize())`` does -- the node preference
-                  governs only self-originated floods;
+                  packet->getPathHashSize())`` does;
                 * the dispatcher itself on a packet being forwarded, whose width
                   belongs to the originator.
 
@@ -290,10 +292,9 @@ class Packet:
                 own call site, which is that default).
 
         Note:
-            ``_path_hash_mode_applied`` is an in-memory attribute, not part of
-            the wire format, so it does not survive a serialize/parse round trip.
-            Anything between a handler and the radio must pass the Packet object
-            itself, or the marked width is silently replaced by the node default.
+            ``_path_hash_mode_applied`` records a width decision for the current
+            frame in memory. Serialize/parse round trips clear it. Pass the
+            Packet object itself to preserve the decision through dispatch.
 
         Raises:
             ValueError: If mode not in (0, 1, 2).
