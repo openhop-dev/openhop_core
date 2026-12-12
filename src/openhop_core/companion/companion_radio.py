@@ -547,10 +547,11 @@ class CompanionRadio(CompanionBase):
 
     def _get_packet_stats(self) -> dict:
         totals = super()._get_packet_stats()
-        # Firmware n_recv_errors: frames the radio failed to read (CRC errors).
-        crc_errors = getattr(self._radio, "crc_error_count", None)
-        if isinstance(crc_errors, int):
-            totals["recv_errors"] = crc_errors
+        # Keep collector diagnostics (uptime and send errors), but use actual
+        # radio traffic for the frame, including forwards and automatic replies.
+        totals.update(self.node.dispatcher.get_packet_stats())
+        totals["total_tx"] = totals["sent"]
+        totals["total_rx"] = totals["flood_rx"] + totals["direct_rx"]
         return totals
 
     # -------------------------------------------------------------------------

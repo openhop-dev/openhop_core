@@ -1373,3 +1373,23 @@ class TestDispatcherSendMarksSeen:
         await dispatcher._process_received_packet(pkt.write_to())
 
         assert mock_handler.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_packet_stats_count_transport_tx_even_when_ack_times_out(dispatcher, monkeypatch):
+    from openhop_core.protocol.constants import (
+        ROUTE_TYPE_TRANSPORT_DIRECT,
+        ROUTE_TYPE_TRANSPORT_FLOOD,
+    )
+
+    dispatcher.tx_delay = 0
+    monkeypatch.setattr("openhop_core.node.dispatcher.ACK_TIMEOUT", 0.001)
+    for route in (ROUTE_TYPE_TRANSPORT_FLOOD, ROUTE_TYPE_TRANSPORT_DIRECT):
+        packet = Packet()
+        packet.header = (PAYLOAD_TYPE_TXT_MSG << 2) | route
+        packet.payload = bytearray(b"unanswered")
+        packet.payload_len = len(packet.payload)
+        assert not await dispatcher.send_packet(packet, wait_for_ack=True)
+    stats = dispatcher.get_packet_stats()
+    assert stats["sent"] == 2
+    assert stats["flood_tx"] == stats["direct_tx"] == 1

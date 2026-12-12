@@ -1444,3 +1444,56 @@ class TestLoginResponseHashCollisions:
         result_a = await task_a
         assert result_a["success"] is True
         assert result_a["tag"] == 111
+
+
+async def test_packet_stats_frame_counts_dispatcher_traffic_once():
+    from openhop_core.companion.frame_server import CompanionFrameServer
+
+    radio = MockRadio()
+    radio.crc_error_count = 3
+    comp = CompanionRadio(radio, LocalIdentity())
+    peer = _make_peer_contact("Peer")
+    comp.contacts.add(peer)
+    assert (await comp.send_binary_req(peer.public_key, b"\x01")).success
+    assert await comp.send_control_data()
+    assert await comp.advertise(flood=True)
+    dispatcher = comp.node.dispatcher
+    for route in (ROUTE_TYPE_DIRECT, ROUTE_TYPE_DIRECT, ROUTE_TYPE_FLOOD):
+        raw = bytes([(PAYLOAD_TYPE_ACK << 2) | route, 0, 1, 2, 3, 4])
+        await dispatcher._process_received_packet(raw, rssi=-80, snr=4)
+    await dispatcher._process_received_packet(b"\xff", rssi=-80, snr=4)
+
+    server = CompanionFrameServer(comp, "01")
+    server._write_queue = asyncio.Queue()
+    await server._handle_cmd(bytes([56, 2]))
+    # Firmware CMD_GET_STATS: recv, sent, TX flood/direct, RX flood/direct, errors.
+    assert server._write_queue.get_nowait() == struct.pack(
+        "<cHBB7I", b">", 30, 24, 2, 4, 3, 2, 1, 1, 2, 3
+    )
+    totals = comp.get_stats(2)
+    assert totals["total_tx"] == 3
+    assert totals["total_rx"] == 3
+
+
+@pytest.mark.parametrize("result", [None, False, OSError("TX failed")])
+async def test_failed_radio_send_does_not_count(result):
+    class FailedRadio(MockRadio):
+        async def send(self, data):
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+    comp = CompanionRadio(FailedRadio(), LocalIdentity())
+    assert not await comp.send_control_data()
+    assert comp.get_stats(2)["sent"] == 0
+
+
+def test_packet_errors_include_each_fabric_radio_once():
+    from openhop_core.rf_fabric.fabric_radio import FabricRadio
+
+    first, second = MockRadio(), MockRadio()
+    first.crc_error_count = 3
+    second.crc_error_count = 5
+    fabric = FabricRadio(radios=[(first, "a"), (second, "b")])
+    comp = CompanionRadio(fabric, LocalIdentity())
+    assert comp.get_stats(2)["recv_errors"] == 8
