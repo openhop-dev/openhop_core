@@ -33,8 +33,8 @@ from openhop_core.hardware.kiss_modem_wrapper import (
     HW_CMD_GET_CAPABILITIES,
     HW_CMD_GET_DEVICE_NAME,
     HW_CMD_GET_FEM_STATE,
-    HW_CMD_GET_RX_BOOSTED_GAIN,
     HW_CMD_GET_MCU_TEMP,
+    HW_CMD_GET_RX_BOOSTED_GAIN,
     HW_CMD_GET_SIGNAL_REPORT,
     HW_CMD_GET_VERSION,
     HW_CMD_REBOOT,
@@ -52,8 +52,8 @@ from openhop_core.hardware.kiss_modem_wrapper import (
     HW_RESP_DEVICE_NAME,
     HW_RESP_FEM_STATE,
     HW_RESP_MCU_TEMP,
-    HW_RESP_RX_BOOSTED_GAIN,
     HW_RESP_OK,
+    HW_RESP_RX_BOOSTED_GAIN,
     HW_RESP_RX_META,
     HW_RESP_SIGNAL_REPORT,
     KISS_CMD_FULLDUPLEX,
@@ -828,6 +828,53 @@ class TestKissAsyncTelemetry:
         assert len(calls) == 1
         assert calls[0][0] == CMD_GET_NOISE_FLOOR
         assert calls[0][2] == 0.42
+
+
+class TestKissNoiseFloor:
+    def test_get_noise_floor_caches_measurement(self):
+        modem = KissModemWrapper(port="/dev/null", auto_configure=False)
+        modem._send_command = MagicMock(return_value=(RESP_NOISE_FLOOR, struct.pack("<h", -112)))
+
+        assert modem.get_noise_floor() == -112
+        assert modem.get_stats()["noise_floor"] == -112
+
+    @pytest.mark.parametrize("cached_noise_floor", [None, -112])
+    def test_get_noise_floor_ignores_zero(self, cached_noise_floor):
+        modem = KissModemWrapper(port="/dev/null", auto_configure=False)
+        modem.stats["noise_floor"] = cached_noise_floor
+        modem._send_command = MagicMock(return_value=(RESP_NOISE_FLOOR, struct.pack("<h", 0)))
+
+        assert modem.get_noise_floor() is None
+        assert modem.get_stats()["noise_floor"] == cached_noise_floor
+
+    def test_reconnect_clears_cached_noise_floor(self):
+        modem = KissModemWrapper(
+            port="/dev/null",
+            auto_configure=False,
+            radio_config={"post_connect_settle_seconds": 0, "reconnect_max_attempts": 1},
+        )
+        modem._send_command = MagicMock(return_value=(RESP_NOISE_FLOOR, struct.pack("<h", -112)))
+        assert modem.get_noise_floor() == -112
+        assert modem.get_cached_noise_floor() == -112
+
+        modem.serial_conn = MagicMock(is_open=True)
+        modem._stop_io_threads = MagicMock()
+        modem._open_serial_and_start_threads = MagicMock(return_value=True)
+        modem._send_command.return_value = None
+        modem._set_kiss_tx_delay = MagicMock()
+
+        modem._reconnect_loop()
+
+        assert modem.is_connected
+        assert modem.get_cached_noise_floor() is None
+
+    def test_get_noise_floor_ignores_short_response(self):
+        modem = KissModemWrapper(port="/dev/null", auto_configure=False)
+        modem.stats["noise_floor"] = -112
+        modem._send_command = MagicMock(return_value=(RESP_NOISE_FLOOR, b"\x90"))
+
+        assert modem.get_noise_floor() is None
+        assert modem.get_stats()["noise_floor"] == -112
 
 
 class TestRadioConfiguration:

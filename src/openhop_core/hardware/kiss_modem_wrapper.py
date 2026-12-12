@@ -800,6 +800,7 @@ class KissModemWrapper(LoRaRadio):
 
     def _run_post_connect_handshake(self) -> bool:
         """Run modem setup steps after serial open."""
+        self.stats["noise_floor"] = None
         if self._post_connect_settle_s > 0:
             logger.debug(
                 "Post-connect settle delay %.2fs before SetHardware handshake",
@@ -2006,7 +2007,7 @@ class KissModemWrapper(LoRaRadio):
         return None
 
     def get_noise_floor(self, timeout: Optional[float] = None) -> Optional[int]:
-        """Get noise floor in dBm.
+        """Get a nonzero noise floor in dBm, or None if no sample is available.
 
         Blocks the caller thread for up to ``timeout`` seconds (default RESPONSE_TIMEOUT).
 
@@ -2016,11 +2017,17 @@ class KissModemWrapper(LoRaRadio):
         t = timeout if timeout is not None else RESPONSE_TIMEOUT
         resp = self._send_command(CMD_GET_NOISE_FLOOR, timeout=t)
         if resp and resp[0] == RESP_NOISE_FLOOR and len(resp[1]) >= 2:
-            # Noise floor is signed 16-bit
             noise = struct.unpack("<h", resp[1][:2])[0]
+            if noise == 0:
+                logger.debug("Modem has not sampled the noise floor yet")
+                return None
             self.stats["noise_floor"] = noise
             return noise
         return None
+
+    def get_cached_noise_floor(self) -> Optional[int]:
+        """Return the last measured noise floor without querying the modem."""
+        return self.stats.get("noise_floor")
 
     def get_modem_stats(self, timeout: Optional[float] = None) -> Optional[Dict[str, int]]:
         """
