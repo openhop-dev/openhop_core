@@ -229,6 +229,8 @@ class Dispatcher:
         # coalesced onto one shared Event.
         self._waiting_acks: dict[int, list[asyncio.Event]] = {}
         self.dedupe_enabled = dedupe_enabled
+        self._delegated_rx_types: frozenset[int] = frozenset()
+        self._duplicate_handler: Optional[Callable[[Packet], Awaitable[None] | None]] = None
 
         # Simple TX lock to prevent concurrent transmissions
         self._tx_lock = asyncio.Lock()
@@ -461,6 +463,23 @@ class Dispatcher:
         """Get handler for payload type, or fallback if not found."""
         return self._handlers.get(ptype, self._fallback_handler)
 
+    def set_duplicate_handler(
+        self,
+        callback: Optional[Callable[[Packet], Awaitable[None] | None]],
+        *,
+        delegated_rx_types: frozenset[int] = frozenset(),
+    ) -> None:
+        """Configure duplicate handling before receiving packets.
+
+        The callback observes only packets suppressed by this dispatcher.
+        For delegated types the downstream handler owns RX history, so a
+        rejected path cannot suppress a better one. TX hashes still protect
+        against echoes, including sends that bypass the downstream handler.
+        The default is to filter all types here when deduplication is enabled.
+        """
+        self._duplicate_handler = callback
+        self._delegated_rx_types = frozenset(delegated_rx_types)
+
     def set_packet_received_callback(
         self, callback: Callable[[Packet], Awaitable[None] | None]
     ) -> None:
@@ -690,14 +709,17 @@ class Dispatcher:
         # this node is the next hop (Mesh::onRecvPacket). A node that overhears
         # an earlier route variant must not mark the path-independent hash seen,
         # or it would later drop the self-stripped copy it is asked to relay.
-        # Flood, zero-hop direct and direct TRACE keep unconditional dedup: the
-        # first two match firmware's up-front markSeen, and the TRACE hash folds
-        # in path_len so its per-hop copies never collide.
         if not self._is_transit_direct_not_next_hop(pkt):
             if self.dedupe_enabled and self.packet_filter.is_duplicate(packet_hash):
                 self._log(f"Duplicate packet ignored (hash: {packet_hash})")
+                if self._duplicate_handler is not None:
+                    try:
+                        await self._invoke_callback(self._duplicate_handler, pkt)
+                    except Exception as exc:
+                        self._log(f"Duplicate handler error: {exc}")
                 return
-            self.packet_filter.track_packet(packet_hash)
+            if pkt.get_payload_type() not in self._delegated_rx_types:
+                self.packet_filter.track_packet(packet_hash)
 
         # Client-repeat: build the retransmit from the just-received packet
         # BEFORE handlers run, so a copy is taken while path/payload are intact

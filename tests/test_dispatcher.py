@@ -1393,3 +1393,55 @@ async def test_packet_stats_count_transport_tx_even_when_ack_times_out(dispatche
     stats = dispatcher.get_packet_stats()
     assert stats["sent"] == 2
     assert stats["flood_tx"] == stats["direct_tx"] == 1
+
+
+@pytest.mark.parametrize("kind", [PAYLOAD_TYPE_ACK, PAYLOAD_TYPE_ADVERT, PAYLOAD_TYPE_GRP_TXT])
+async def test_duplicate_callback_only_for_suppressed_packets(dispatcher, kind):
+    raw, dropped, routed = Mock(), AsyncMock(), AsyncMock()
+    dispatcher.add_raw_rx_subscriber(raw)
+    dispatcher.set_duplicate_handler(dropped, delegated_rx_types=frozenset({PAYLOAD_TYPE_TXT_MSG}))
+    dispatcher.register_fallback_handler(routed)
+    data = create_test_packet(kind, b"payload")
+    await dispatcher._process_received_packet(data, -70, 5)
+    await dispatcher._process_received_packet(data, -80, 2)
+    assert raw.call_count == 2
+    assert routed.await_count == 1
+    dropped.assert_awaited_once()
+    assert dropped.await_args.args[0]._rssi == -80
+    assert dispatcher.get_packet_stats()["recv"] == 2
+
+
+async def test_delegated_receives_pass_through_but_tx_echo_is_suppressed(dispatcher):
+    dropped, routed = Mock(), AsyncMock()
+    dispatcher.set_duplicate_handler(dropped, delegated_rx_types=frozenset({PAYLOAD_TYPE_TXT_MSG}))
+    dispatcher.register_fallback_handler(routed)
+    header = (PAYLOAD_TYPE_TXT_MSG << 2) | ROUTE_TYPE_FLOOD
+    first = bytes([header, 0]) + b"payload"
+    repeat = bytes([header, 1, 0xAB]) + b"payload"
+    await dispatcher._process_received_packet(first)
+    await dispatcher._process_received_packet(repeat)
+    assert routed.await_count == 2
+    dropped.assert_not_called()
+
+    pkt = Packet()
+    pkt.read_from(first)
+    assert await dispatcher.send_packet(pkt, wait_for_ack=False)
+    await dispatcher._process_received_packet(repeat)
+    dropped.assert_called_once()
+    assert routed.await_count == 2
+
+
+async def test_duplicate_observer_failure_cannot_release_filtered_packet(dispatcher):
+    dropped = Mock(side_effect=RuntimeError("storage unavailable"))
+    routed = AsyncMock()
+    dispatcher.set_duplicate_handler(dropped)
+    dispatcher.register_fallback_handler(routed)
+    data = create_test_packet(PAYLOAD_TYPE_TXT_MSG, b"payload")
+    await dispatcher._process_received_packet(data)
+    await dispatcher._process_received_packet(data)
+    assert routed.await_count == 1
+    dropped.assert_called_once()
+    dispatcher.dedupe_enabled = False
+    await dispatcher._process_received_packet(data)
+    assert routed.await_count == 2
+    dropped.assert_called_once()
