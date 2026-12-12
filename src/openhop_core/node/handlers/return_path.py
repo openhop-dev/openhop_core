@@ -239,6 +239,12 @@ def _hop_count(len_byte: int) -> int:
         return 0
 
 
+class _Claim(float):
+    """A teach's cooldown time, told apart from an equal time by identity."""
+
+    __slots__ = ()
+
+
 class _FloodCopy:
     """The best-received copy of one flood reply, keyed by its packet hash.
 
@@ -378,6 +384,24 @@ class ReturnPathTeacher:
         """Await every in-flight teach. Intended for shutdown and for tests."""
         if self._pending_teaches:
             await asyncio.gather(*tuple(self._pending_teaches), return_exceptions=True)
+
+    def _restore_cooldown(self, key: bytes, previous: Optional[float], claim: float) -> None:
+        """Give back a teach's cooldown claim, unless a newer teach replaced it.
+
+        Compared by identity: a newer claim made in the same clock tick has the
+        same value but is another object.
+        """
+        if self._last_taught.get(key) is not claim:
+            return
+        if previous is None:
+            self._last_taught.pop(key, None)
+        else:
+            self._last_taught[key] = previous
+
+    def cancel_pending(self) -> None:
+        """Cancel teaches still waiting out their settle delay (shutdown)."""
+        for task in tuple(self._pending_teaches):
+            task.cancel()
 
     @property
     def enabled(self) -> bool:
@@ -839,7 +863,9 @@ class ReturnPathTeacher:
 
         # Claim the cooldown now: everything past this point is asynchronous.
         previous = self._last_taught.get(key)
-        self._last_taught[key] = self._time()
+        claim = _Claim(self._time())
+        self._last_taught[key] = claim
+        state = {"injecting": False}
 
         # Firmware queues this send (sendDirect with a 3s delay) rather than
         # blocking. Awaiting it here would stall the RX path — the injector can
@@ -849,6 +875,8 @@ class ReturnPathTeacher:
             self._dispatch_teach(
                 key=key,
                 previous_cooldown=previous,
+                claim=claim,
+                state=state,
                 dest_hash=dest_hash,
                 secret=secret,
                 embedded_path=embedded_path,
@@ -862,6 +890,15 @@ class ReturnPathTeacher:
         )
         self._pending_teaches.add(task)
         task.add_done_callback(self._pending_teaches.discard)
+
+        def _release_if_cancelled(t: "asyncio.Future") -> None:
+            # Cancelled before the send began (including before the task ever
+            # ran): nothing went out, so give the claim back. Once the injector
+            # has the packet, whether it was sent is unknown; keep the claim.
+            if t.cancelled() and not state["injecting"]:
+                self._restore_cooldown(key, previous, claim)
+
+        task.add_done_callback(_release_if_cancelled)
         return True
 
     async def _dispatch_teach(
@@ -869,6 +906,8 @@ class ReturnPathTeacher:
         *,
         key: bytes,
         previous_cooldown: Optional[float],
+        claim: float,
+        state: dict,
         dest_hash: int,
         secret: bytes,
         embedded_path: bytes,
@@ -881,7 +920,9 @@ class ReturnPathTeacher:
     ) -> None:
         """Wait out the settle window, then build and transmit the best teach.
 
-        Rolls the cooldown back on any failure so the next trigger can retry.
+        Rolls the cooldown back on a failure, so the next trigger can retry;
+        the scheduler's done callback does the same for a cancellation before
+        the send. Either rollback yields to a newer claim.
         """
         if settle_s > 0.0:
             await self._settle(settle_s)
@@ -912,12 +953,11 @@ class ReturnPathTeacher:
             # sends it DIRECT along the out_path we already hold for the peer.
             teach.header = (teach.header & ~PH_ROUTE_MASK) | ROUTE_TYPE_DIRECT
             teach.set_path(out_path, out_path_len)
-            await self._injector(teach)
+            state["injecting"] = True
+            if await self._injector(teach) is False:
+                raise RuntimeError("packet injector rejected the teach")
         except Exception as e:
-            if previous_cooldown is None:
-                self._last_taught.pop(key, None)
-            else:
-                self._last_taught[key] = previous_cooldown
+            self._restore_cooldown(key, previous_cooldown, claim)
             self._log(f"[ReturnPath] Failed to send teach to 0x{dest_hash:02X}: {e}")
             return
 

@@ -508,7 +508,7 @@ class CompanionRadio(CompanionBase):
     def import_private_key(self, key: bytes) -> bool:
         try:
             self._identity = LocalIdentity(seed=key)
-            self._pending_ack_crcs.clear()
+            self._pending_acks.clear()
             self.node = MeshNode(
                 radio=self._radio,
                 local_identity=self._identity,
@@ -613,13 +613,13 @@ class CompanionRadio(CompanionBase):
         """Dispatcher raw-RX subscriber: count every frame the radio delivered."""
         self.stats.record_recv()
 
-    async def _on_ack_received(self, crc: int) -> bool:
+    async def _on_ack_received(self, crc: int, packet: Optional[Packet] = None) -> bool:
         """Called by dispatcher when an ACK CRC is received; fire send_confirmed if pending.
 
         Returns whether the CRC matched a pending app-side send, so the ACK
         handler can mark the packet do-not-retransmit (firmware onAckRecv).
         """
-        return await self._try_confirm_send(crc)
+        return await self._try_confirm_send(crc, packet=packet)
 
     async def _on_raw_custom_received(self, pkt: Packet) -> None:
         """Dispatcher RAW_CUSTOM handler: fire raw_data_received(payload, snr, rssi)."""

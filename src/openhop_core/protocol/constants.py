@@ -120,6 +120,8 @@ CONTACT_TYPE_HYBRID = 4
 REQ_TYPE_GET_STATUS = 0x01  # Get repeater stats (RepeaterStats struct)
 REQ_TYPE_GET_TELEMETRY_DATA = 0x03  # Get telemetry data (CayenneLPP)
 REQ_TYPE_GET_OWNER_INFO = 0x07  # Variable-length: tag(4) + "version\nname\nowner" (simple_repeater)
+REQ_TYPE_SUBSCRIBE = 0x08  # Telemetry delta push subscription (sensor; repeater since 1.19)
+REQ_TYPE_UNSUBSCRIBE = 0x09
 TELEM_PERM_BASE = 0x01
 TELEM_PERM_LOCATION = 0x02
 TELEM_PERM_ENVIRONMENT = 0x04
@@ -175,3 +177,12 @@ TXT_TYPE_SIGNED_PLAIN = 2
 # command is CLI_COMMAND and only its reply is CLI_DATA. Receivers still accept
 # CLI_DATA as a command for older senders (simple_repeater onPeerDataRecv).
 TXT_TYPE_CLI_COMMAND = 3
+
+
+# ---------------------------------------------------------------------------
+# Dispatcher error-event flags (firmware src/Dispatcher.h). Servers report the
+# sticky OR of these as ``err_events`` in GET_STATUS; ``clear stats`` resets it.
+ERR_EVENT_FULL = 1 << 0  # packet pool full, a send failed
+ERR_EVENT_CAD_TIMEOUT = 1 << 1  # sent into a busy channel after the CAD timeout
+ERR_EVENT_STARTRX_TIMEOUT = 1 << 2  # radio out of receive mode too long
+ERR_EVENT_DIAG1 = 1 << 8  # role-specific; servers: invalid text payload received

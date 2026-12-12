@@ -147,7 +147,10 @@ class _MessagingCommandsMixin:
         companion answers to the extension subtypes themselves.
         """
         if len(data) < 6:
-            self._write_err(ERR_CODE_ILLEGAL_ARG)
+            # Firmware's branch requires len >= 7 (code, txt_type, channel,
+            # timestamp); a shorter frame falls through to its final
+            # "unsupported command" answer.
+            self._write_err(ERR_CODE_UNSUPPORTED_CMD)
             return
         txt_type = data[0]
         if txt_type == OPENHOP_CHANNEL_SCOPE_PROBE:

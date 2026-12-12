@@ -64,6 +64,13 @@ class MockRadio:
 
 
 class TestCompanionRadioInit:
+    def test_import_private_key_clears_pending_acks(self):
+        comp = CompanionRadio(MockRadio(), LocalIdentity())
+        comp._track_pending_ack(42, recipient_key=LocalIdentity().get_public_key())
+
+        assert comp.import_private_key(bytes(range(32))) is True
+        assert not comp._pending_acks
+
     def test_init_creates_stores(self):
         radio = MockRadio()
         identity = LocalIdentity()
@@ -1039,7 +1046,7 @@ async def test_cli_text_messages_arm_no_pending_ack(txt_type, expects_ack):
 
     assert result.success is True
     assert len(radio.sent) == 1
-    assert bool(comp._pending_ack_crcs) is expects_ack
+    assert bool(comp._pending_acks) is expects_ack
     # The SENT frame reports this token verbatim. Firmware sets expected_ack = 0
     # for either CLI type, so an app told a nonzero one would arm a wait for an
     # ACK nobody sends -- a repeater answers a CLI command with a CLI_DATA reply.

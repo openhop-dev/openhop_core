@@ -657,6 +657,34 @@ class TestRxTxLocking:
 class TestTransmissionLifecycle:
     """End-to-end and component-level transmission correctness."""
 
+    async def test_send_applies_bw500_workaround_before_set_tx(self, radio, mock_lora):
+        from openhop_core.hardware.lora.LoRaRF.SX126x import SX126x
+
+        _make_tx_succeed(radio, mock_lora)
+        register = [0xAD]
+        transmitted = []
+        mock_lora._bw = 500000
+        mock_lora.REG_TX_MODULATION = 0x0889
+        mock_lora.getPakcetType.return_value = SX126x.LORA_MODEM
+        mock_lora.readRegister.return_value = register
+
+        def write_register(address, data, length):
+            assert (address, length) == (0x0889, 1)
+            register[0] = data[0]
+
+        def write_command(opcode, data, length):
+            if opcode == 0x83:
+                transmitted.append(register[0])
+
+        mock_lora.writeRegister.side_effect = write_register
+        mock_lora._writeBytes.side_effect = write_command
+        mock_lora._fixLoRaBw500 = SX126x._fixLoRaBw500.__get__(mock_lora, SX126x)
+        mock_lora.setTx = SX126x.setTx.__get__(mock_lora, SX126x)
+
+        await radio.send(b"payload")
+
+        assert transmitted == [0xA9]
+
     async def test_happy_path_returns_metadata_dict(self, radio, mock_lora):
         _make_tx_succeed(radio, mock_lora)
         result = await radio.send(b"hello world")
@@ -997,12 +1025,23 @@ class TestRxBackgroundTask:
         radio._rx_done_event.set()
         await asyncio.sleep(0.1)  # 10× the background-task polling interval
 
-    async def _run_task_with(self, radio, *, irq_flags, payload=b"data", callback=None):
-        """Start background task, fire one IRQ cycle, stop task, return radio."""
+    async def _run_task_with(
+        self, radio, *, irq_flags, payload=b"data", callback=None, until=None
+    ):
+        """Start background task, fire one IRQ cycle, stop task, return radio.
+
+        ``until`` names what the cycle should produce; the task gets up to two
+        seconds to produce it, since a busy CI runner can take longer than the
+        fixed wait the cycle allows.
+        """
         if callback:
             radio.set_rx_callback(callback)
         task = asyncio.get_running_loop().create_task(radio._rx_irq_background_task())
         await self._one_rx_cycle(radio, irq_flags, payload)
+        if until is not None:
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while not until() and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.01)
         radio._initialized = False
         task.cancel()
         try:
@@ -1014,13 +1053,19 @@ class TestRxBackgroundTask:
     async def test_rx_callback_invoked_with_packet_bytes(self, radio):
         received = []
         await self._run_task_with(
-            radio, irq_flags=IRQ_RX_DONE, payload=b"hello", callback=received.append
+            radio,
+            irq_flags=IRQ_RX_DONE,
+            payload=b"hello",
+            callback=received.append,
+            until=lambda: b"hello" in received,
         )
         assert b"hello" in received
 
     async def test_crc_error_increments_counter(self, radio):
         initial = radio.crc_error_count
-        await self._run_task_with(radio, irq_flags=IRQ_CRC_ERR)
+        await self._run_task_with(
+            radio, irq_flags=IRQ_CRC_ERR, until=lambda: radio.crc_error_count > initial
+        )
         assert radio.crc_error_count == initial + 1
 
     async def test_crc_error_does_not_invoke_rx_callback(self, radio):
