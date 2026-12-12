@@ -129,7 +129,7 @@ class TestApplyPathHashMode:
         """path_hash_mode=1 on a fresh packet (0 hops) → path_len=0x40."""
         bridge = _make_bridge(path_hash_mode=1)
         pkt = Packet()
-        pkt.header = 0x06
+        pkt.header = (PAYLOAD_TYPE_GRP_DATA << 2) | ROUTE_TYPE_FLOOD
         pkt.path_len = 0
         pkt.path = bytearray()
         pkt.payload = bytearray(b"test")
@@ -142,10 +142,10 @@ class TestApplyPathHashMode:
         assert pkt.get_path_hash_count() == 0
 
     def test_skips_nonzero_hops(self):
-        """Packets with existing hops (stored contact path) are untouched."""
+        """Floods with existing hops keep their path encoding."""
         bridge = _make_bridge(path_hash_mode=2)
         pkt = Packet()
-        pkt.header = 0x06
+        pkt.header = (PAYLOAD_TYPE_GRP_DATA << 2) | ROUTE_TYPE_FLOOD
         # 3 hops with 1-byte hashes
         pkt.set_path(b"\xaa\xbb\xcc")
         pkt.payload = bytearray(b"test")
@@ -154,9 +154,9 @@ class TestApplyPathHashMode:
         original_path_len = pkt.path_len
         bridge._apply_path_hash_mode(pkt)
 
-        # path_len unchanged — the contact path is preserved
         assert pkt.path_len == original_path_len
         assert pkt.get_path_hash_count() == 3
+        assert not getattr(pkt, "_path_hash_mode_applied", False)
 
     def test_all_modes(self):
         """Verify mode 0→0x00, mode 1→0x40, mode 2→0x80 on fresh packets."""
@@ -168,7 +168,7 @@ class TestApplyPathHashMode:
         for mode, (expected_path_len, expected_hash_size) in expected.items():
             bridge = _make_bridge(path_hash_mode=mode)
             pkt = Packet()
-            pkt.header = 0x06
+            pkt.header = (PAYLOAD_TYPE_GRP_DATA << 2) | ROUTE_TYPE_FLOOD
             pkt.path_len = 0
             pkt.path = bytearray()
             pkt.payload = bytearray(b"x")
@@ -189,8 +189,7 @@ class TestApplyPathHashMode:
         """Trace packets use path for SNR values, not routing hashes."""
         bridge = _make_bridge(path_hash_mode=1)
         pkt = Packet()
-        # Trace packet: payload_type=PAYLOAD_TYPE_TRACE, route_type=ROUTE_TYPE_DIRECT
-        pkt.header = (PAYLOAD_TYPE_TRACE << 2) | ROUTE_TYPE_DIRECT
+        pkt.header = (PAYLOAD_TYPE_TRACE << 2) | ROUTE_TYPE_FLOOD
         pkt.path_len = 0
         pkt.path = bytearray()
         pkt.payload = bytearray(b"trace_data")
@@ -203,11 +202,12 @@ class TestApplyPathHashMode:
         assert pkt.get_path_hash_size() == 1
         assert pkt.get_path_hash_count() == 0
 
-    def test_sets_path_hash_mode_applied_marker(self):
+    @pytest.mark.parametrize("route", [ROUTE_TYPE_FLOOD, ROUTE_TYPE_TRANSPORT_FLOOD])
+    def test_sets_path_hash_mode_applied_marker(self, route):
         """Companion sets _path_hash_mode_applied so dispatcher does not overwrite."""
         bridge = _make_bridge(path_hash_mode=1)
         pkt = Packet()
-        pkt.header = 0x06
+        pkt.header = (PAYLOAD_TYPE_GRP_DATA << 2) | route
         pkt.path_len = 0
         pkt.path = bytearray()
         pkt.payload = bytearray(b"x")
@@ -215,7 +215,85 @@ class TestApplyPathHashMode:
 
         bridge._apply_path_hash_mode(pkt)
 
+        assert pkt.path_len == 0x40
         assert getattr(pkt, "_path_hash_mode_applied", False) is True
+
+    @pytest.mark.parametrize("route", [ROUTE_TYPE_DIRECT, ROUTE_TYPE_TRANSPORT_DIRECT])
+    def test_skips_zero_hop_direct_routes(self, route):
+        bridge = _make_bridge(path_hash_mode=2)
+        pkt = Packet()
+        pkt.header = (PAYLOAD_TYPE_GRP_DATA << 2) | route
+
+        bridge._apply_path_hash_mode(pkt)
+
+        assert pkt.path_len == 0x00
+        assert not getattr(pkt, "_path_hash_mode_applied", False)
+
+
+class TestOriginatedPathHashMode:
+    @pytest.fixture
+    def bridge_and_packets(self):
+        sent = []
+
+        async def capture(pkt, wait_for_ack=False):
+            sent.append(pkt)
+            return True
+
+        bridge = CompanionBridge(LocalIdentity(), capture, node_name="Test")
+        bridge.prefs.path_hash_mode = 2
+        return bridge, sent
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "flood, route, path_len",
+        [(False, ROUTE_TYPE_DIRECT, 0x00), (True, ROUTE_TYPE_FLOOD, 0x80)],
+    )
+    async def test_advertise(self, bridge_and_packets, flood, route, path_len):
+        bridge, sent = bridge_and_packets
+
+        assert await bridge.advertise(flood=flood)
+
+        (pkt,) = sent
+        assert pkt.get_route_type() == route
+        assert pkt.path_len == path_len
+        assert pkt.get_path_hash_size() == (bridge.prefs.path_hash_mode + 1 if flood else 1)
+        assert getattr(pkt, "_path_hash_mode_applied", False) is flood
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("data", [None, b"\x80\x04"])
+    async def test_control_data(self, bridge_and_packets, data):
+        bridge, sent = bridge_and_packets
+
+        assert await bridge.send_control_data(data)
+
+        (pkt,) = sent
+        assert pkt.get_route_type() == ROUTE_TYPE_DIRECT
+        assert pkt.path_len == 0x00
+        assert not getattr(pkt, "_path_hash_mode_applied", False)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path_len, path", [(0x00, b""), (0x41, b"\xaa\xbb")])
+    async def test_direct_text(self, bridge_and_packets, path_len, path):
+        bridge, sent = bridge_and_packets
+        pub_key = LocalIdentity().get_public_key()
+        assert bridge.contacts.add(
+            Contact(
+                public_key=pub_key,
+                name="Recipient",
+                adv_type=ADV_TYPE_CHAT,
+                out_path_len=path_len,
+                out_path=path,
+            )
+        )
+
+        result = await bridge.send_text_message(pub_key, "hello", wait_for_ack=False)
+
+        assert result.success
+        (pkt,) = sent
+        assert pkt.get_route_type() == ROUTE_TYPE_DIRECT
+        assert pkt.path_len == path_len
+        assert bytes(pkt.path) == path
+        assert not getattr(pkt, "_path_hash_mode_applied", False)
 
 
 # ---------------------------------------------------------------------------

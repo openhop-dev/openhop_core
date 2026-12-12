@@ -265,7 +265,10 @@ class Packet:
     ) -> None:
         """Set path_len bits 6-7 from path_hash_mode for 0-hop packets (skip TRACE).
 
-        Used by companion, handlers and dispatcher so the rule lives in one place.
+        Callers apply the node preference only to self-originated floods.
+        As in firmware, zero-hop sends keep ``path_len`` at ``0x00`` and direct
+        sends with a stored path keep its encoded width.
+
         TRACE packets are excluded because the repeater's trace handler uses
         path/path_len for SNR values, not routing hashes.
 
@@ -281,8 +284,7 @@ class Packet:
                   (``base_config._apply_path_hash_mode``);
                 * a server handler mirroring the width of the request it is
                   answering, which is what firmware's ``sendFloodReply(...,
-                  packet->getPathHashSize())`` does -- the node preference
-                  governs only self-originated floods;
+                  packet->getPathHashSize())`` does;
                 * the dispatcher itself on a packet being forwarded, whose width
                   belongs to the originator.
 

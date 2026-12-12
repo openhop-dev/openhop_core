@@ -806,7 +806,11 @@ class Dispatcher:
         self.path_hash_mode = mode
 
     def _apply_default_path_hash_mode(self, pkt: Packet) -> None:
-        """Apply dispatcher default path hash mode if set and packet is eligible."""
+        """Default the width of self-originated floods whose width is still undecided.
+
+        Zero-hop sends keep ``path_len`` at ``0x00`` and direct sends with a stored
+        path keep its encoded width, as in firmware.
+        """
         if self.path_hash_mode is None:
             return
         route_type = pkt.get_route_type()

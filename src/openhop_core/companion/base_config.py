@@ -9,7 +9,7 @@ import time
 from typing import Optional
 
 from ..protocol import Packet
-from ..protocol.constants import ROUTE_TYPE_FLOOD
+from ..protocol.constants import ROUTE_TYPE_FLOOD, ROUTE_TYPE_TRANSPORT_FLOOD
 from ..protocol.transport_keys import get_auto_key_for, scope_packet
 from .constants import (
     DEFAULT_ALLOWED_REPEAT_FREQ_RANGES,
@@ -528,15 +528,14 @@ class _DeviceConfigMixin:
         self._scope_packet(pkt, key)
 
     def _apply_path_hash_mode(self, pkt: Packet) -> None:
-        """Encode the device's path_hash_mode in originated packets.
+        """Apply the device's path hash preference only to self-originated floods.
 
-        When a packet has 0 hops (freshly originated), sets bits 6-7 of
-        ``path_len`` to encode the hash size from ``prefs.path_hash_mode``.
-        Packets with existing hops (stored contact paths) are untouched.
-        Trace packets are excluded because the repeater's trace handler uses
-        ``path``/``path_len`` to store SNR values, not routing hashes.
-        Sets ``_path_hash_mode_applied`` so the dispatcher does not overwrite.
+        As in firmware, zero-hop sends keep ``path_len`` at ``0x00`` and direct
+        sends with a stored path keep its encoded width. Mark eligible floods
+        with ``_path_hash_mode_applied`` to preserve their width in the dispatcher.
         """
+        if pkt.get_route_type() not in (ROUTE_TYPE_FLOOD, ROUTE_TYPE_TRANSPORT_FLOOD):
+            return
         pkt.apply_path_hash_mode(self.prefs.path_hash_mode, mark_applied=True)
 
     # -------------------------------------------------------------------------
