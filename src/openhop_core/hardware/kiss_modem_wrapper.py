@@ -815,6 +815,7 @@ class KissModemWrapper(LoRaRadio):
 
     def _run_post_connect_handshake(self) -> bool:
         """Run modem setup steps after serial open."""
+        self.stats["noise_floor"] = None
         if self._post_connect_settle_s > 0:
             logger.debug(
                 "Post-connect settle delay %.2fs before SetHardware handshake",
@@ -2041,7 +2042,7 @@ class KissModemWrapper(LoRaRadio):
 
     def get_cached_noise_floor(self) -> Optional[int]:
         """Return the last measured noise floor without querying the modem."""
-        return self.stats["noise_floor"]
+        return self.stats.get("noise_floor")
 
     def get_modem_stats(self, timeout: Optional[float] = None) -> Optional[Dict[str, int]]:
         """

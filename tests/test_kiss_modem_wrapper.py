@@ -847,6 +847,27 @@ class TestKissNoiseFloor:
         assert modem.get_noise_floor() is None
         assert modem.get_stats()["noise_floor"] == cached_noise_floor
 
+    def test_reconnect_clears_cached_noise_floor(self):
+        modem = KissModemWrapper(
+            port="/dev/null",
+            auto_configure=False,
+            radio_config={"post_connect_settle_seconds": 0, "reconnect_max_attempts": 1},
+        )
+        modem._send_command = MagicMock(return_value=(RESP_NOISE_FLOOR, struct.pack("<h", -112)))
+        assert modem.get_noise_floor() == -112
+        assert modem.get_cached_noise_floor() == -112
+
+        modem.serial_conn = MagicMock(is_open=True)
+        modem._stop_io_threads = MagicMock()
+        modem._open_serial_and_start_threads = MagicMock(return_value=True)
+        modem._send_command.return_value = None
+        modem._set_kiss_tx_delay = MagicMock()
+
+        modem._reconnect_loop()
+
+        assert modem.is_connected
+        assert modem.get_cached_noise_floor() is None
+
     def test_get_noise_floor_ignores_short_response(self):
         modem = KissModemWrapper(port="/dev/null", auto_configure=False)
         modem.stats["noise_floor"] = -112
