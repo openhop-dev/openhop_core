@@ -127,6 +127,9 @@ class Dispatcher:
         self.radio = radio
         self.tx_delay = tx_delay
         self.state: DispatcherState = DispatcherState.IDLE
+        self._recv = 0
+        self._flood_rx = self._direct_rx = 0
+        self._flood_tx = self._direct_tx = 0
 
         self.packet_received_callback: Optional[Callable[[Packet], Awaitable[None] | None]] = None
         self.packet_sent_callback: Optional[Callable[[Packet], Awaitable[None] | None]] = None
@@ -596,6 +599,8 @@ class Dispatcher:
         # An explicitly captured None must not pick up a later reception's id.
         if rx_radio_id is _RX_RADIO_ID_UNSET:
             rx_radio_id = self._get_rx_radio_id()
+        # The radio delivered a frame even if parsing or filtering rejects it.
+        self._recv += 1
         # Notify raw RX subscribers so clients can track repeats
         if rssi is not None:
             rssi_val = rssi
@@ -630,6 +635,12 @@ class Dispatcher:
             self.packet_filter.blacklist(raw_hash)
             self._log(f"Blacklisted malformed packet (raw hash: {raw_hash})")
             return
+
+        # Like firmware checkRecv, classify before duplicate suppression.
+        if pkt.is_route_flood():
+            self._flood_rx += 1
+        else:
+            self._direct_rx += 1
 
         # Use per-packet rssi/snr when provided (avoids race); else fall back to radio last values
         pkt._rssi = rssi if rssi is not None else self.radio.get_last_rssi()
@@ -1357,11 +1368,17 @@ class Dispatcher:
             self._log(f"Radio transmit error{radio_label}: {e}")
             self.state = DispatcherState.IDLE
             return (False, None, None)
-        if tx_metadata is None:
+        if tx_metadata is None or tx_metadata is False:
             radio_label = f" radio={tx_radio_id}" if tx_radio_id else ""
             self._log(f"Radio transmit returned no confirmation metadata{radio_label}")
             self.state = DispatcherState.IDLE
             return (False, None, None)
+        # Count completed transmissions independently of any later ACK timeout.
+        if packet.is_route_flood():
+            self._flood_tx += 1
+        else:
+            self._direct_tx += 1
+
         # Spend the airtime budget on the completed transmit (client-repeat only).
         if self._client_repeat_enabled:
             self._debit_tx_budget(packet)
@@ -1739,6 +1756,27 @@ class Dispatcher:
     # ------------------------------------------------------------------
     def _log(self, msg: str) -> None:
         self._logger.info(msg)
+
+    def get_packet_stats(self) -> dict[str, int]:
+        """Node-wide CMD_GET_STATS counters, shared by all hosted identities."""
+        stats = {
+            "recv": self._recv,
+            "sent": self._flood_tx + self._direct_tx,
+            "flood_tx": self._flood_tx,
+            "direct_tx": self._direct_tx,
+            "flood_rx": self._flood_rx,
+            "direct_rx": self._direct_rx,
+        }
+        # FabricRadio proxies unknown attributes to its default radio. Read
+        # each physical radio directly so we include all and count none twice.
+        fabric = getattr(self.radio, "fabric", self.radio)
+        radios = getattr(fabric, "radios", None)
+        sources = radios.values() if isinstance(radios, dict) else (self.radio,)
+        for radio in sources:
+            errors = getattr(radio, "crc_error_count", None)
+            if isinstance(errors, int):
+                stats["recv_errors"] = stats.get("recv_errors", 0) + errors
+        return stats
 
     def get_filter_stats(self) -> dict:
         """Get current packet filter statistics."""

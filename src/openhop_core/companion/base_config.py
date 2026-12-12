@@ -554,6 +554,10 @@ class _DeviceConfigMixin:
             }
         elif stats_type == STATS_TYPE_RADIO:
             return self._get_radio_stats()
+        return self._get_packet_stats()
+
+    def _get_packet_stats(self) -> dict:
+        """Packet counters. Override in CompanionRadio to add radio-level errors."""
         return self.stats.get_totals()
 
     def _get_radio_stats(self) -> dict:

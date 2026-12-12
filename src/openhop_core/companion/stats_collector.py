@@ -25,8 +25,20 @@ class StatsCollector:
         else:
             self.packets.direct_tx += 1
 
+    def record_recv(self) -> None:
+        """Record one frame received by the radio (firmware ``getPacketsRecv``).
+
+        Counted for every reception, before parsing, blacklisting or duplicate
+        filtering, so it includes repeats heard from several repeaters.
+        """
+        self.packets.recv += 1
+
     def record_rx(self, is_flood: bool) -> None:
-        """Record a successful reception."""
+        """Record a parsed received packet (firmware ``n_recv_flood``/``n_recv_direct``).
+
+        Firmware counts these in ``Dispatcher::checkRecv`` before ``hasSeen``,
+        so duplicates count too.
+        """
         if is_flood:
             self.packets.flood_rx += 1
         else:
@@ -50,6 +62,9 @@ class StatsCollector:
             "tx_errors": self.packets.tx_errors,
             "total_tx": self.packets.flood_tx + self.packets.direct_tx,
             "total_rx": self.packets.flood_rx + self.packets.direct_rx,
+            # CMD_GET_STATS packets frame fields (firmware radio-level counters).
+            "recv": self.packets.recv,
+            "sent": self.packets.flood_tx + self.packets.direct_tx,
             "uptime_secs": self.get_uptime_secs(),
         }
 
