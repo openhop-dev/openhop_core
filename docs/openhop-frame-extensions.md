@@ -137,8 +137,10 @@ equivalent.
 ### Deriving the key
 
 The key is a raw 16-byte MeshCore `TransportKey`. For a public auto-hashtag
-region it is the first 16 bytes of `SHA-256` over the ASCII region name
-including the leading `#`:
+region it is the first 16 bytes of `SHA-256` over the region name's UTF-8
+bytes, including the leading `#` (added when the name has none). As in
+firmware, the stored name is cut to 30 bytes first. Private `$` regions are
+never derived from their name:
 
 ```python
 from openhop_core.protocol.transport_keys import get_auto_key_for
