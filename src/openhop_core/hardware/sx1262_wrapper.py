@@ -666,6 +666,17 @@ class SX1262Radio(LoRaRadio):
                                 self._pending_rx_irq_status &= ~claimed_rx_irq
                                 irqStat = claimed_rx_irq or self._last_irq_status
 
+                                # A waiter may already have completed when the pre-TX
+                                # drain clears its event. Do not re-arm RX for that
+                                # stale wake: a following packet may now be in flight.
+                                if not irqStat & (
+                                    self.lora.IRQ_RX_DONE
+                                    | self.lora.IRQ_CRC_ERR
+                                    | self.lora.IRQ_HEADER_ERR
+                                    | self.lora.IRQ_TIMEOUT
+                                ):
+                                    continue
+
                                 if irqStat & self.lora.IRQ_CRC_ERR:
                                     self.crc_error_count += 1
 

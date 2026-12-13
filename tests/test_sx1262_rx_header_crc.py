@@ -104,7 +104,11 @@ async def test_drain_then_rx_task_handles_the_event_once(radio, crc_on):
 
     await radio._drain_pending_rx_irq_before_buffer_reuse()
     radio._rx_done_event.set()  # a wake-up that raced the drain
-    await _finish_rx_cycle(radio)
+    await _conc._wait_condition(lambda: not radio._rx_done_event.is_set(), timeout=1)
+    radio._initialized = False
+    radio._rx_irq_task.cancel()
+    await asyncio.gather(radio._rx_irq_task, return_exceptions=True)
+    radio.lora.request.assert_not_called()
 
     assert received == ([b"abc"] if crc_on else [])
     assert radio.crc_error_count == before + (0 if crc_on else 1)
