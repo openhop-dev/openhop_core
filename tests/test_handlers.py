@@ -2707,6 +2707,28 @@ class TestLoginServerHandler:
 
         return pkt
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("accepted", [True, False])
+    @pytest.mark.parametrize("with_sync", [True, False])
+    async def test_awaitable_authentication_controls_real_login_reply(self, accepted, with_sync):
+        import asyncio
+
+        if with_sync:
+
+            async def authenticate(identity, secret, password, timestamp, sync_since=None):
+                await asyncio.sleep(0)
+                return accepted and password == "test-admin", 3
+
+        else:
+
+            async def authenticate(identity, secret, password, timestamp):
+                await asyncio.sleep(0)
+                return accepted and password == "test-admin", 3
+
+        self.handler.authenticate = authenticate
+        await self.handler(self._build_login_packet(password="test-admin"))
+        assert bool(self.sent_packets) is accepted
+
     def test_payload_type(self):
         """LoginServerHandler handles ANON_REQ packets."""
         from openhop_core.node.handlers.login_server import LoginServerHandler

@@ -13,7 +13,7 @@ See examples/login_server.py for a complete implementation.
 import random
 import struct
 import time
-from typing import Callable, Optional
+from typing import Awaitable, Callable, Optional
 
 from ...protocol import CryptoUtils, Identity, Packet, PacketBuilder, PathUtils
 from ...protocol.constants import (
@@ -61,6 +61,8 @@ class LoginServerHandler(BaseHandler):
     - firmware_version (1 byte): Firmware version level
     """
 
+    SUPPORTS_ASYNC_AUTH = True
+
     @staticmethod
     def payload_type() -> int:
         return PAYLOAD_TYPE_ANON_REQ
@@ -69,7 +71,9 @@ class LoginServerHandler(BaseHandler):
         self,
         local_identity,
         log_fn: Callable[[str], None],
-        authenticate_callback: Callable[[Identity, bytes, str, int], tuple[bool, int]],
+        authenticate_callback: Callable[
+            [Identity, bytes, str, int], tuple[bool, int] | Awaitable[tuple[bool, int]]
+        ],
         is_room_server: bool = False,
         get_out_path: Optional[Callable[[Identity], Optional[tuple[bytes, int]]]] = None,
         clear_out_path: Optional[Callable[[Identity], None]] = None,
@@ -81,7 +85,8 @@ class LoginServerHandler(BaseHandler):
             local_identity: Server's local identity
             log_fn: Logging function
             authenticate_callback: Function(client_identity, shared_secret, password, timestamp)
-                                   Returns: (success: bool, permissions: int).
+                                   Returns: (success: bool, permissions: int), or
+                                   an awaitable yielding that tuple.
                                    ``permissions`` must carry the role in its low
                                    two bits using the firmware ClientACL values
                                    (see PERM_ACL_* in protocol.constants).
@@ -246,7 +251,7 @@ class LoginServerHandler(BaseHandler):
 
             sig = inspect.signature(self.authenticate)
             if "sync_since" in sig.parameters:
-                success, permissions = self.authenticate(
+                authentication = self.authenticate(
                     client_identity,
                     shared_secret,
                     password,
@@ -255,9 +260,13 @@ class LoginServerHandler(BaseHandler):
                 )
             else:
                 # Old signature without sync_since
-                success, permissions = self.authenticate(
+                authentication = self.authenticate(
                     client_identity, shared_secret, password, client_timestamp
                 )
+
+            if inspect.isawaitable(authentication):
+                authentication = await authentication
+            success, permissions = authentication
 
             if success:
                 self.log("[LoginServer] Authentication successful")
