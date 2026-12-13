@@ -410,13 +410,11 @@ class _DeviceConfigMixin:
     def set_flood_region(self, region_name: Optional[str] = None) -> None:
         """Set flood scope from a region name (e.g., ``'#usa'``) or clear it.
 
-        Derives the 16-byte transport key automatically via SHA-256 of the
-        region name.  A leading ``#`` is added if not already present.
-        Pass ``None`` to clear this transient region override.
+        Public region names derive a 16-byte transport key. Use
+        ``set_flood_scope`` with a private key or ``set_flood_unscoped`` for
+        wildcard traffic. Pass ``None`` to clear this transient override.
         """
         if region_name:
-            if not region_name.startswith("#"):
-                region_name = f"#{region_name}"
             self._flood_transport_key = get_auto_key_for(region_name)
             self._flood_unscoped = False
         else:
