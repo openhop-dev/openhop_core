@@ -140,6 +140,15 @@ class TestSetFloodRegion:
         companion.set_flood_region(None)
         assert companion._flood_transport_key is None
 
+    @pytest.mark.parametrize("name", ["$private", "*"])
+    def test_region_without_a_derived_key_preserves_scope(self, name):
+        companion = _make_companion()
+        companion.set_flood_region("#test")
+        existing = companion._flood_transport_key
+        with pytest.raises(ValueError):
+            companion.set_flood_region(name)
+        assert companion._flood_transport_key == existing
+
     def test_same_key_with_or_without_prefix(self):
         c1 = _make_companion()
         c2 = _make_companion()

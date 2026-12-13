@@ -20,8 +20,9 @@ import struct
 
 import pytest
 
-from openhop_core.protocol import Packet, transport_keys
+from openhop_core.protocol import Packet
 from openhop_core.protocol.constants import ROUTE_TYPE_FLOOD, ROUTE_TYPE_TRANSPORT_FLOOD
+from openhop_core.protocol.region_map import RegionEntry, RegionMap
 from openhop_core.protocol.transport_keys import (
     calc_transport_code,
     get_auto_key_for,
@@ -91,6 +92,33 @@ class TestKeyDerivation:
 
     def test_implicit_region_name_matches_explicit_hashtag(self):
         assert get_auto_key_for("nl-li") == get_auto_key_for("#nl-li")
+
+    def test_documented_hashtag_key(self):
+        # MeshCore docs/companion_protocol.md, Hashtag Channels.
+        assert get_auto_key_for("#test").hex() == "9cd8fcf22a47333b591d96a2b848b73f"
+
+    @pytest.mark.parametrize("prefix", ["#", ""])
+    def test_firmware_stored_name_limit(self, prefix):
+        boundary = prefix + "a" * (30 - len(prefix))
+        # RegionEntry stores 30 bytes. RegionMap adds an implicit hash afterward.
+        stored = (boundary + "extra").encode("utf-8")[:30]
+        hash_input = stored if prefix else b"#" + stored
+        expected = hashlib.sha256(hash_input).digest()[:16]
+        assert get_auto_key_for(boundary) == expected
+        assert get_auto_key_for(boundary + "extra") == expected
+        assert RegionMap().first_key_for(RegionEntry(id=1, name=boundary + "extra")) == expected
+
+    def test_utf8_region_name(self):
+        assert get_auto_key_for("#Québec") == hashlib.sha256(b"#Qu\xc3\xa9bec").digest()[:16]
+
+    def test_firmware_truncation_can_split_utf8(self):
+        # The C string copy keeps the first byte of é when it straddles the limit.
+        expected = hashlib.sha256(b"#" + b"a" * 28 + b"\xc3").digest()[:16]
+        assert get_auto_key_for("#" + "a" * 28 + "é") == expected
+
+    def test_private_region_cannot_derive_a_key(self):
+        with pytest.raises(ValueError, match="explicit transport key"):
+            get_auto_key_for("$x")
 
 
 class TestFirmwareCompatibility:
@@ -317,20 +345,13 @@ class TestScopedGrpTxtVectors:
         assert pkt.transport_codes[1] == 0
 
     @pytest.mark.parametrize(
-        "digest_head,expected",
-        [(b"\x00\x00", 0x0001), (b"\xff\xff", 0xFFFE)],
+        "payload,expected",
+        [("91320000", 0x0001), ("7d9b0000", 0xFFFE)],
         ids=["null-code", "broadcast-code"],
     )
-    def test_reserved_codes_are_mapped_away(self, monkeypatch, digest_head, expected):
-        """0x0000 and 0xFFFF are reserved; firmware substitutes 0x0001/0xFFFE.
-
-        No region name is known to hash onto either, so the HMAC is forced to
-        land there -- otherwise this branch of calc_transport_code is never run.
-        """
-        monkeypatch.setattr(
-            transport_keys.CryptoUtils,
-            "_hmac_sha256",
-            staticmethod(lambda key, data: digest_head + bytes(30)),
-        )
-
-        assert calc_transport_code(get_auto_key_for("#USA"), _captured_grp_txt()) == expected
+    def test_reserved_codes_are_mapped_away(self, payload, expected):
+        # For #usa and payload type 3, the raw HMAC starts with 0000 or FFFF.
+        pkt = Packet()
+        assert pkt.read_from(bytes.fromhex("0d00" + payload))
+        assert pkt.get_payload_type() == 3
+        assert calc_transport_code(get_auto_key_for("#usa"), pkt) == expected

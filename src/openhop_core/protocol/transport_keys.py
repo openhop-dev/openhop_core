@@ -2,7 +2,7 @@
 Transport Key utilities for mesh packet authentication.
 
 Simple implementation matching the C++ MeshCore transport key functionality:
-- Generate 128-bit key from region name (SHA256 of ASCII name)
+- Generate 128-bit key from region name (SHA256 of the firmware name bytes)
 - Calculate transport codes using HMAC-SHA256
 """
 
@@ -25,17 +25,19 @@ def get_auto_key_for(name: str) -> bytes:
     Returns:
         bytes: 16-byte transport key
     """
-    if not name:
+    # RegionEntry::name stores up to 30 bytes plus a NUL terminator.
+    # RegionMap adds an implicit '#' after storage, so the hash input can
+    # be 31 bytes. A cut UTF-8 sequence stays cut.
+    stored_name = name.partition("\0")[0].encode("utf-8")[:30]
+    if not stored_name:
         raise ValueError("Region name cannot be empty")
+    if stored_name.startswith(b"$"):
+        raise ValueError("Private regions require an explicit transport key")
+    if stored_name.startswith(b"*"):
+        raise ValueError("The wildcard region has no transport key")
 
-    # Match MeshCore RegionMap behavior: non-hashtag names are treated as
-    # implicit auto-hashtag regions by prepending '#'.
-    canonical_name = name if name.startswith("#") else f"#{name}"
-
-    if len(canonical_name) > 64:
-        raise ValueError("Region name is too long (max 64 characters)")
-    key_hash = CryptoUtils.sha256(canonical_name.encode("ascii"))
-    return key_hash[:16]  # First 16 bytes (128 bits)
+    hash_input = stored_name if stored_name.startswith(b"#") else b"#" + stored_name
+    return CryptoUtils.sha256(hash_input)[:16]
 
 
 def calc_transport_code(key: bytes, packet) -> int:

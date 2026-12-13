@@ -83,19 +83,8 @@ class RegionMap:
                     yield key
             return
 
-        if not name:
-            return
-
-        # Public hashtag region: firmware treats names starting with '#' as
-        # canonical, and everything else as an "implicit hashtag" region.
-        if name[0] == "#":
-            canonical = name
-        else:
-            canonical = f"#{name}"
-
-        # Reuse the existing SHA-256 → 16-byte key logic
         try:
-            yield get_auto_key_for(canonical)
+            yield get_auto_key_for(name)
         except ValueError:
             # Invalid region name; ignore it rather than raising in callers.
             return
