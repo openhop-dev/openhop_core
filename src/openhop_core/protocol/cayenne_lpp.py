@@ -121,4 +121,3 @@ def encode_direction(channel: int, degrees: float) -> bytes:
     Bearings are modular, so the value wraps into 0-360 rather than clamping.
     """
     return _add_field(channel, LPP_DIRECTION, float(degrees) % 360.0)
-
