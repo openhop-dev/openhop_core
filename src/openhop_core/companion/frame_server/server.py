@@ -13,6 +13,7 @@ Frame format:
 
 import asyncio
 import logging
+from contextvars import ContextVar
 from typing import Any, Callable, Optional
 
 from ..constants import (
@@ -146,6 +147,10 @@ class CompanionFrameServer(
         self._client_reader: Optional[asyncio.StreamReader] = None
         self._write_queue: Optional[asyncio.Queue] = None
         self._writer_task: Optional[asyncio.Task] = None
+        self._client_handover_lock = asyncio.Lock()
+        self._reply_queue: ContextVar[Optional[asyncio.Queue]] = ContextVar(
+            "companion_reply_queue", default=None
+        )
         self._app_target_ver = 0
 
         # Pre-compute padded device info bytes for _cmd_device_query. Version string

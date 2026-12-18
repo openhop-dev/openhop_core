@@ -1380,6 +1380,157 @@ class _DummyWriter:
         return self.closed
 
 
+class _RecordingClientWriter(_DummyWriter):
+    def __init__(self, reader):
+        super().__init__()
+        self.reader = reader
+        self.frames = []
+
+    def write(self, data):
+        self.frames.append(data)
+
+    def close(self):
+        super().close()
+        self.reader.feed_eof()
+
+
+async def _wait_for_frame_client(predicate):
+    for _ in range(100):
+        if predicate():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("Client did not reach the expected state")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("background_reply", [False, True])
+async def test_evicted_client_late_reply_cannot_reach_replacement(background_reply):
+    """An awaited or background command reply belongs to the requesting connection."""
+    bridge = Mock()
+    bridge.contacts.max_contacts = 1000
+    server = CompanionFrameServer(bridge, "f5", port=0, client_idle_timeout_sec=None)
+    entered, release = asyncio.Event(), asyncio.Event()
+    children = []
+
+    async def reply():
+        entered.set()
+        await release.wait()
+        server._write_frame(bytes([RESP_CODE_NO_MORE_MESSAGES]))
+        # Bridge notifications remain useful to the currently connected app.
+        server._enqueue_frame(bytes([PUSH_CODE_MSG_WAITING]))
+
+    async def command(_data):
+        if background_reply:
+            children.append(asyncio.create_task(reply()))
+        else:
+            await reply()
+
+    server._cmd_handlers[0x0A] = command  # SYNC_NEXT_MESSAGE may await SQLite.
+    readers = [asyncio.StreamReader(), asyncio.StreamReader()]
+    writers = [_RecordingClientWriter(r) for r in readers]
+    tasks = [asyncio.create_task(server._handle_client(readers[0], writers[0]))]
+    try:
+        await _wait_for_frame_client(lambda: server._client_writer is writers[0])
+        readers[0].feed_data(b"<\x01\x00\x0a")
+        await asyncio.wait_for(entered.wait(), 1)
+        tasks.append(asyncio.create_task(server._handle_client(readers[1], writers[1])))
+        await _wait_for_frame_client(lambda: server._client_writer is writers[1])
+        release.set()
+        await asyncio.wait_for(tasks[0], 1)
+        if children:
+            await asyncio.gather(*children)
+        await _wait_for_frame_client(lambda: bool(writers[1].frames))
+        assert writers[1].frames == [b">\x01\x00" + bytes([PUSH_CODE_MSG_WAITING])]
+        # The replacement's own request still receives its response.
+        server.bridge.get_time.return_value = 123
+        readers[1].feed_data(b"<\x01\x00" + bytes([CMD_GET_DEVICE_TIME]))
+        await _wait_for_frame_client(lambda: len(writers[1].frames) >= 2)
+        assert writers[1].frames[-1] == b">\x05\x00\x09" + struct.pack("<I", 123)
+    finally:
+        release.set()
+        for reader in readers:
+            reader.feed_eof()
+        await asyncio.gather(*tasks, *children, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_evicted_client_buffered_command_is_not_dispatched():
+    bridge = Mock()
+    bridge.contacts.max_contacts = 1000
+    server = CompanionFrameServer(bridge, "f5", port=0, client_idle_timeout_sec=None)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class PausedReader(asyncio.StreamReader):
+        async def readexactly(self, n):
+            entered.set()
+            await release.wait()
+            return await super().readexactly(n)
+
+    readers = [PausedReader(), asyncio.StreamReader()]
+    writers = [_RecordingClientWriter(r) for r in readers]
+    handler = AsyncMock()
+    server._cmd_handlers[CMD_GET_DEVICE_TIME] = handler
+    tasks = [asyncio.create_task(server._handle_client(readers[0], writers[0]))]
+    try:
+        await _wait_for_frame_client(lambda: server._client_writer is writers[0])
+        readers[0].feed_data(b"<\x01\x00" + bytes([CMD_GET_DEVICE_TIME]))
+        await asyncio.wait_for(entered.wait(), 1)
+        tasks.append(asyncio.create_task(server._handle_client(readers[1], writers[1])))
+        await _wait_for_frame_client(lambda: server._client_writer is writers[1])
+        release.set()
+        await asyncio.wait_for(tasks[0], 1)
+        handler.assert_not_awaited()
+    finally:
+        release.set()
+        for reader in readers:
+            reader.feed_eof()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_client_handover_evicts_every_replaced_writer():
+    bridge = Mock()
+    bridge.contacts.max_contacts = 1000
+    server = CompanionFrameServer(bridge, "f5", port=0, client_idle_timeout_sec=None)
+    entered, release = asyncio.Event(), asyncio.Event()
+    readers = [asyncio.StreamReader() for _ in range(3)]
+    writers = [_RecordingClientWriter(r) for r in readers]
+    writer_tasks = []
+    original_loop = server._writer_loop
+
+    async def track_writer(writer):
+        writer_tasks.append(asyncio.current_task())
+        await original_loop(writer)
+
+    async def wait_closed():
+        entered.set()
+        await release.wait()
+
+    server._writer_loop = track_writer
+    writers[0].wait_closed = wait_closed
+    tasks = [asyncio.create_task(server._handle_client(readers[0], writers[0]))]
+    try:
+        await _wait_for_frame_client(lambda: server._client_writer is writers[0])
+        tasks.append(asyncio.create_task(server._handle_client(readers[1], writers[1])))
+        await asyncio.wait_for(entered.wait(), 1)
+        tasks.append(asyncio.create_task(server._handle_client(readers[2], writers[2])))
+        # Both incoming callbacks are runnable while the first handover is paused.
+        await asyncio.sleep(0)
+        release.set()
+        await _wait_for_frame_client(lambda: server._client_writer is writers[2])
+        assert writers[0].closed
+        assert writers[1].closed
+        assert not writers[2].closed
+    finally:
+        release.set()
+        for reader in readers:
+            reader.feed_eof()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for task in writer_tasks:
+            task.cancel()
+        await asyncio.gather(*writer_tasks, return_exceptions=True)
+
+
 @pytest.mark.asyncio
 async def test_evicted_handler_cleanup_does_not_cancel_new_writer_task():
     """Old handler finally block must not tear down new client writer state."""
