@@ -2253,8 +2253,11 @@ class SX1262Radio(LoRaRadio):
             # This helps edge-detection/polling GPIO backends establish a baseline.
             _ = self._gpio_manager.read_pin(self.irq_pin_number)
 
-            # Give polling backends one more cycle to observe the baseline state.
-            await asyncio.sleep(0.02)  # one poll cycle
+            # Native periphery uses kernel edge events, not polling. Keep the
+            # baseline guard for polling and unknown/external GPIO backends.
+            # This is before SetCad; scan completion still comes from its IRQ.
+            if getattr(self._gpio_manager, "_backend", None) != "periphery":
+                await asyncio.sleep(0.02)  # one poll cycle
 
             # Step 7: Start CAD operation
             self.lora.setCad()

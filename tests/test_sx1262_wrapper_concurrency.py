@@ -884,6 +884,80 @@ class TestCADAndLBT:
     def _arm_cad_event(self, radio, detected: bool):
         arm_cad_completion(radio, detected=detected)
 
+    @pytest.mark.parametrize("backend", ["periphery", "gpiod", "unknown", None])
+    async def test_cad_baseline_pause_only_skipped_for_known_edge_backend(
+        self, radio, backend
+    ):
+        """Edge IRQs need no polling cycle; polling/unknown GPIO keeps its guard."""
+        gpio = SimpleNamespace(read_pin=lambda *_: False)
+        if backend is not None:
+            gpio._backend = backend
+        radio._gpio_manager = gpio
+        radio.txen_pin = radio.rxen_pin = -1
+        delays = []
+        before_cad = []
+        real_sleep = asyncio.sleep
+        self._arm_cad_event(radio, detected=True)
+        complete = radio.lora.setCad.side_effect
+
+        async def record_sleep(delay):
+            delays.append(delay)
+            await real_sleep(0)
+
+        def start_cad():
+            before_cad.extend(delays)
+            complete()
+
+        radio.lora.setCad.side_effect = start_cad
+        with patch(
+            "openhop_core.hardware.sx1262_wrapper.asyncio.sleep", record_sleep
+        ):
+            result = await radio.perform_cad(timeout=0.1)
+
+        assert result is True
+        assert before_cad.count(0.02) == (0 if backend == "periphery" else 1)
+
+    @pytest.mark.parametrize(
+        "frequency,sf,bw,cr,symbols,irq_delay,ldro",
+        [
+            (433000000, 7, 125000, 5, 2, 0.003, False),
+            (869618000, 8, 62500, 8, 2, 0.011, False),
+            (915000000, 12, 62500, 8, 2, 0.165, True),
+            (869525000, 10, 125000, 6, 16, 0.136, False),
+        ],
+    )
+    async def test_edge_cad_waits_for_completion_across_radio_settings(
+        self, radio, frequency, sf, bw, cr, symbols, irq_delay, ldro
+    ):
+        """Skipping a pre-start guard must not shorten the actual CAD scan."""
+        radio._gpio_manager._backend = "periphery"
+        radio.frequency = frequency
+        radio.spreading_factor = sf
+        radio.bandwidth = bw
+        radio.coding_rate = cr
+        self._arm_cad_event(radio, detected=True)
+        complete = radio.lora.setCad.side_effect
+        timers = []
+
+        def start_cad():
+            timers.append(asyncio.get_running_loop().call_later(irq_delay, complete))
+
+        radio.lora.setCad.side_effect = start_cad
+        try:
+            result = await radio.perform_cad(
+                timeout=0.5, calibration=True, cad_symbol_num=symbols
+            )
+        finally:
+            for timer in timers:
+                timer.cancel()
+
+        assert result["cad_done"] is True
+        assert result["detected"] is True
+        assert result["cad_symbol_num"] == symbols
+        assert radio.frequency == frequency
+        radio.lora.setRfFrequency.assert_not_called()
+        radio.lora.setLoRaModulation.assert_called_once_with(sf, bw, cr, ldro)
+
     async def test_perform_cad_channel_clear_returns_false(self, radio):
         self._arm_cad_event(radio, detected=False)
         result = await radio.perform_cad(timeout=1.0)
