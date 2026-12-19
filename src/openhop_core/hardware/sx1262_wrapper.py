@@ -559,7 +559,7 @@ class SX1262Radio(LoRaRadio):
 
         except Exception as e:
             logger.error(f"IRQ handler error: {e}")
-            self._tx_done_event.set()
+            # A failed read cannot confirm TX_DONE; completion polling may still recover.
             if not self._tx_buffer_busy:
                 self._rx_done_event.set()
 

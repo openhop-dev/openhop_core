@@ -363,14 +363,23 @@ class TestInterruptHandlerDispatch:
         radio.lora = None
         radio._handle_interrupt()  # must not raise
 
-    def test_spi_exception_sets_both_fallback_events(self, radio):
-        """If getIrqStatus throws, fallback: set tx_done AND rx_done."""
-        radio.lora.getIrqStatus.side_effect = OSError("SPI bus error")
+    @pytest.mark.parametrize("error", [OSError("SPI bus error"), TimeoutError("BUSY 0x12")])
+    @pytest.mark.parametrize("tx_busy", [False, True])
+    def test_irq_read_error_cannot_signal_tx_success(self, radio, error, tx_busy):
+        """Retain idle RX wakeups, but require a real completion indication for TX."""
+        radio.lora.getIrqStatus.side_effect = error
+        radio._tx_buffer_busy = tx_busy
         radio._tx_done_event.clear()
         radio._rx_done_event.clear()
         radio._handle_interrupt()
+        assert not radio._tx_done_event.is_set()
+        assert radio._rx_done_event.is_set() is (not tx_busy)
+
+    def test_irq_error_preserves_verified_tx_completion(self, radio):
+        radio._tx_done_event.set()
+        radio.lora.getIrqStatus.side_effect = OSError("SPI bus error")
+        radio._handle_interrupt()
         assert radio._tx_done_event.is_set()
-        assert radio._rx_done_event.is_set()
 
     def test_combined_tx_rx_irq_dispatches_both(self, radio):
         """Edge case: both TX_DONE and RX_DONE set in same register."""
@@ -2304,6 +2313,148 @@ class TestTxRxPinControl:
 
 
 class TestBusyReadiness:
+    @pytest.mark.parametrize("phase,opcode", [("restore", 0x80), ("retune", 0x02)])
+    async def test_wrapper_reports_command_busy_failure(self, radio, caplog, phase, opcode):
+        from openhop_core.hardware.lora.LoRaRF.SX126x import SX126x
+
+        now = 0.0
+
+        def sleep(delay):
+            nonlocal now
+            now += delay
+
+        chip = SX126x()
+        chip._busy = 20
+        chip._txen = -1
+        chip._rxGain = chip.RX_GAIN_BOOSTED
+        chip.set_gpio_manager(SimpleNamespace(_pins={20: SimpleNamespace(read=lambda: True)}))
+        spi = Mock()
+        chip.set_spi_transport(spi)
+        radio.lora = chip
+        previous = (radio.frequency, radio.bandwidth, radio.spreading_factor, radio.coding_rate)
+        clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+        with (
+            patch("openhop_core.hardware.lora.LoRaRF.SX126x.time", clock),
+            caplog.at_level(5, logger="SX1262_wrapper"),
+        ):
+            if phase == "restore":
+                await radio._restore_rx_mode()
+                assert any("Failed to restore RX mode:" in r.message for r in caplog.records)
+                assert not any("RX_CONTINUOUS restored" in r.message for r in caplog.records)
+            else:
+                assert radio._apply_radio_params(869618000, 62500, 8, 8) is False
+                assert (radio.frequency, radio.bandwidth,
+                        radio.spreading_factor, radio.coding_rate) == previous
+                assert not any("Radio reconfigured:" in r.message for r in caplog.records)
+        assert now == pytest.approx(5.0)
+        spi.xfer2.assert_not_called()
+        assert any("BUSY" in r.message and f"0x{opcode:02X}" in r.message
+                   for r in caplog.records)
+
+    @pytest.mark.parametrize(
+        "operation,opcode",
+        [
+            (lambda c: c.writeBuffer(0, (1, 2, 3), 3), 0x0E),
+            (lambda c: c.setRx(c.RX_CONTINUOUS), 0x82),
+            (lambda c: c.getIrqStatus(), 0x12),
+            (lambda c: c.readBuffer(0, 3), 0x1E),
+            (lambda c: c.request(c.RX_CONTINUOUS), 0x02),
+            (lambda c: c.setTxPower(22, c.TX_POWER_SX1262), 0x0D),
+            (lambda c: c.setTx(64000), 0x11),
+        ],
+    )
+    def test_busy_command_raises_at_first_five_second_timeout(self, operation, opcode):
+        """Exercise the actual guard; compound operations must stop at the first failure."""
+        from openhop_core.hardware.lora.LoRaRF.SX126x import SX126x
+
+        now = 0.0
+
+        def sleep(delay):
+            nonlocal now
+            now += delay
+
+        cs = Mock()
+        chip = SX126x()
+        chip._busy = 20
+        chip._cs_define = 8
+        chip._rxGain = chip.RX_GAIN_BOOSTED
+        chip.set_gpio_manager(
+            SimpleNamespace(_pins={20: SimpleNamespace(read=lambda: True), 8: cs})
+        )
+        spi = Mock()
+        chip.set_spi_transport(spi)
+        clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+        with patch("openhop_core.hardware.lora.LoRaRF.SX126x.time", clock):
+            with pytest.raises(TimeoutError, match=f"BUSY.*0x{opcode:02X}"):
+                operation(chip)
+        assert now == pytest.approx(5.0)
+        spi.xfer2.assert_not_called()
+        cs.write.assert_not_called()
+
+    @pytest.mark.parametrize("later_tx_done", [False, True])
+    async def test_real_send_after_irq_busy_timeout_requires_tx_done(
+        self, radio, caplog, later_tx_done
+    ):
+        """An IRQ read failure must not turn into full-send success; later TX_DONE may."""
+        from openhop_core.hardware.lora.LoRaRF.SX126x import SX126x
+
+        now = 0.0
+        high = False
+        recovered = False
+        failed_irq_events = []
+        commands = []
+        loop = asyncio.get_running_loop()
+
+        def sleep(delay):
+            nonlocal now
+            now += delay
+
+        def fail_irq_read():
+            nonlocal high, recovered
+            high = True
+            radio._handle_interrupt()
+            failed_irq_events.append(radio._tx_done_event.is_set())
+            high = False
+            recovered = True
+
+        class SPI:
+            def xfer2(self, data):
+                commands.append(data[0])
+                if data[0] == 0x83:
+                    loop.call_soon(fail_irq_read)
+                response = [0] * len(data)
+                if data[0] == 0x12 and recovered and later_tx_done:
+                    response[-1] = IRQ_TX_DONE
+                return response
+
+        chip = SX126x()
+        chip._busy = 20
+        chip._cs_define = chip._txen = -1
+        chip.set_gpio_manager(SimpleNamespace(_pins={20: SimpleNamespace(read=lambda: high)}))
+        chip.set_spi_transport(SPI())
+        radio.lora = chip
+        radio.lbt_enabled = False
+        radio._gpio_manager._backend = "periphery"
+        clock = SimpleNamespace(monotonic=lambda: now, time=lambda: now, sleep=sleep)
+        with (
+            patch("openhop_core.hardware.lora.LoRaRF.SX126x.time", clock),
+            patch("openhop_core.hardware.sx1262_wrapper.time", clock),
+            caplog.at_level(logging.ERROR, logger="SX1262_wrapper"),
+        ):
+            if later_tx_done:
+                assert isinstance(await radio.send(b"test"), dict)
+            else:
+                with pytest.raises(RuntimeError, match="TX completion timeout"):
+                    await radio.send(b"test")
+        assert failed_irq_events == [False]
+        assert now == pytest.approx(5.0)
+        assert commands.count(0x83) == 1
+        assert commands[-1] == 0x82  # Cleanup restored RX after either outcome.
+        assert not radio._tx_lock.locked()
+        assert not radio._tx_buffer_busy
+        assert any("IRQ handler error:" in r.message and "BUSY" in r.message
+                   and "0x12" in r.message for r in caplog.records)
+
     @pytest.mark.parametrize("high,timeout", [(False, 0), (True, 0), (False, 25)])
     def test_sdk_busy_probe_reads_once_without_waiting(self, high, timeout):
         from openhop_core.hardware.lora.LoRaRF.SX126x import SX126x
@@ -2484,7 +2635,8 @@ class TestTraceDiagnostics:
         spi = Mock()
         chip.set_spi_transport(spi)
         with caplog.at_level(5, logger="SX126x"):
-            assert chip._writeBytes(0x82, (0xFF,) * 3, 3) is None
+            with pytest.raises(TimeoutError, match="BUSY.*0x82"):
+                chip._writeBytes(0x82, (0xFF,) * 3, 3)
         chip.busyCheck.assert_called_once_with()
         spi.xfer2.assert_not_called()
         assert any("command skipped" in r.getMessage() for r in caplog.records)

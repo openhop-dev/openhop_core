@@ -1720,7 +1720,7 @@ class SX126x(BaseLoRa):
                     TRACE_LEVEL, "[RADIO] command skipped op=0x%02X reason=busy mono=%.6f",
                     opCode, time.monotonic(),
                 )
-            return
+            raise TimeoutError(f"SX126x BUSY timeout before SPI write command 0x{opCode:02X}")
 
         buf = [opCode]
         for i in range(nBytes):
@@ -1758,7 +1758,7 @@ class SX126x(BaseLoRa):
         self, opCode: int, nBytes: int, address: tuple = (), nAddress: int = 0
     ) -> tuple:
         if self.busyCheck():
-            return ()
+            raise TimeoutError(f"SX126x BUSY timeout before SPI read command 0x{opCode:02X}")
 
         buf = [opCode]
         for i in range(nAddress):
