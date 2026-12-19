@@ -2221,6 +2221,17 @@ class SX1262Radio(LoRaRadio):
                     )
                     acquired_tx_lock = True
                 except asyncio.TimeoutError:
+                    if logger.isEnabledFor(TRACE_LEVEL):
+                        logger.log(
+                            TRACE_LEVEL,
+                            "[CAD] lock wait timeout mono=%.6f wait_limit_ms=%.1f "
+                            "calibration=%s tx_lock=%s tx_buffer_busy=%s acquired=False",
+                            time.monotonic(),
+                            max(0.1, float(timeout) + 0.25) * 1000,
+                            calibration,
+                            self._tx_lock.locked(),
+                            self._tx_buffer_busy,
+                        )
                     if calibration:
                         return {
                             "frequency": self.frequency,

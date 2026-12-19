@@ -1215,6 +1215,41 @@ class TestCADAndLBT:
         with pytest.raises(RuntimeError, match="hardware fault"):
             await radio.perform_cad(timeout=0.1)
 
+    @pytest.mark.parametrize("level", [logging.DEBUG, 5])
+    async def test_cad_lock_timeout_trace_adds_no_radio_reads(
+        self, radio, mock_lora, caplog, level
+    ):
+        """Observe a real held-lock timeout without changing CAD ownership or sampling RF."""
+        await radio._tx_lock.acquire()
+        radio._tx_buffer_busy = True
+        clock = SimpleNamespace(monotonic=Mock(return_value=123.456), time=lambda: 1000.0)
+        try:
+            with (
+                patch("openhop_core.hardware.sx1262_wrapper.time", clock),
+                caplog.at_level(level, logger="SX1262_wrapper"),
+            ):
+                result = await radio.perform_cad(timeout=0.0, calibration=True)
+            assert result["error"] == "cad_waited_for_tx_lock_timeout"
+            assert result["cad_done"] is False
+            assert radio._tx_lock.locked()
+            assert radio._tx_buffer_busy
+            mock_lora.setCad.assert_not_called()
+            assert not [c for c in mock_lora.method_calls if c[0].startswith(("get", "read"))]
+            markers = [r for r in caplog.records if "[CAD] lock wait timeout" in r.getMessage()]
+            if level == 5:
+                assert len(markers) == 1 and markers[0].levelno == 5
+                assert "mono=123.456000 wait_limit_ms=250.0" in markers[0].getMessage()
+                assert "calibration=True tx_lock=True tx_buffer_busy=True acquired=False" in (
+                    markers[0].getMessage()
+                )
+                clock.monotonic.assert_called_once_with()
+            else:
+                assert markers == []
+                clock.monotonic.assert_not_called()
+        finally:
+            radio._tx_lock.release()
+            radio._tx_buffer_busy = False
+
     @pytest.mark.parametrize("detected", [False, True])
     @pytest.mark.parametrize("calibration", [False, True])
     async def test_perform_cad_recovers_completed_irq_after_missing_event(
