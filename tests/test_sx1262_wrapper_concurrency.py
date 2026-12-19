@@ -2488,6 +2488,86 @@ class TestBeginInitSequence:
     """begin() must initialise correctly and handle failure modes."""
 
     @pytest.mark.parametrize(
+        "tcxo,startup_errors,remaining",
+        [(True, 0x0020, 0), (False, 0, 0), (True, 0x0121, 0x0040)],
+    )
+    async def test_startup_errors_logged_then_cleared_after_calibration(
+        self, radio, mock_lora, caplog, tcxo, startup_errors, remaining
+    ):
+        radio._initialized = False
+        radio.use_dio3_tcxo = tcxo
+        mock_lora.getDeviceErrors.side_effect = [startup_errors, remaining]
+
+        def clear_errors():
+            assert any(
+                f"Device errors after calibration: 0x{startup_errors:04X}" in r.getMessage()
+                for r in caplog.records
+            ), "Preserve startup error evidence before clearing the register"
+
+        mock_lora.clearDeviceErrors.side_effect = clear_errors
+        with (
+            patch("openhop_core.hardware.sx1262_wrapper.SX126x", return_value=mock_lora),
+            patch.object(radio, "_bind_instance_spi_transport"),
+            patch.object(radio, "_rx_irq_background_task", new_callable=AsyncMock),
+            caplog.at_level(logging.INFO, logger="SX1262_wrapper"),
+        ):
+            assert radio.begin() is True
+            await radio._rx_irq_task
+
+        calls = mock_lora.mock_calls
+        reads = [i for i, c in enumerate(calls) if c == call.getDeviceErrors()]
+        assert len(reads) == 2
+        assert (
+            calls.index(call.calibrate(0x7F))
+            < calls.index(call.calibrateImageForFrequency(radio.frequency))
+            < reads[0]
+            < calls.index(call.clearDeviceErrors())
+            < reads[1]
+            < calls.index(call.request(mock_lora.RX_CONTINUOUS))
+        )
+        if tcxo:
+            assert calls.index(
+                call.setDio3TcxoCtrl(mock_lora.DIO3_OUTPUT_1_8, mock_lora.TCXO_DELAY_5)
+            ) < calls.index(call.calibrate(0x7F))
+        mock_lora.clearDeviceErrors.assert_called_once_with()
+        records = [
+            r for r in caplog.records if "Device errors after startup clear:" in r.getMessage()
+        ]
+        assert len(records) == 1
+        assert f"0x{remaining:04X}" in records[0].getMessage()
+        assert records[0].levelno == (logging.WARNING if remaining else logging.INFO)
+
+    @pytest.mark.parametrize("failure", ["initial_read", "clear", "verification_read"])
+    async def test_startup_error_baseline_failure_does_not_prevent_rx(
+        self, radio, mock_lora, caplog, failure
+    ):
+        radio._initialized = False
+        if failure == "initial_read":
+            mock_lora.getDeviceErrors.side_effect = RuntimeError("read failed")
+        elif failure == "clear":
+            mock_lora.getDeviceErrors.return_value = 0x0020
+            mock_lora.clearDeviceErrors.side_effect = RuntimeError("clear failed")
+        else:
+            mock_lora.getDeviceErrors.side_effect = [0x0020, RuntimeError("readback failed")]
+        with (
+            patch("openhop_core.hardware.sx1262_wrapper.SX126x", return_value=mock_lora),
+            patch.object(radio, "_bind_instance_spi_transport"),
+            patch.object(radio, "_rx_irq_background_task", new_callable=AsyncMock),
+            caplog.at_level(logging.WARNING, logger="SX1262_wrapper"),
+        ):
+            assert radio.begin() is True
+            await radio._rx_irq_task
+
+        assert any(
+            "Could not establish device-error baseline" in r.getMessage() for r in caplog.records
+        )
+        assert not any(
+            "Device errors after startup clear:" in r.getMessage() for r in caplog.records
+        )
+        assert mock_lora.clearDeviceErrors.call_count == (0 if failure == "initial_read" else 1)
+        mock_lora.request.assert_called_once_with(mock_lora.RX_CONTINUOUS)
+
+    @pytest.mark.parametrize(
         "frequency,calibration",
         [
             (433000000, (0x6B, 0x6F)),
@@ -2620,6 +2700,8 @@ class TestBeginInitSequence:
         result = radio.begin()
         assert result is True
         mock_lora.reset.assert_not_called()
+        mock_lora.getDeviceErrors.assert_not_called()
+        mock_lora.clearDeviceErrors.assert_not_called()
 
     async def test_begin_configures_rx_continuous_at_end(self, mock_lora, mock_gpio):
         from openhop_core.hardware.sx1262_wrapper import SX1262Radio

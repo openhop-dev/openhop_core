@@ -1057,6 +1057,23 @@ class SX1262Radio(LoRaRadio):
             # Calibrate here to preserve ordering before RF switch/clamp setup.
             self.lora.calibrateImageForFrequency(self.frequency)
 
+            # Preserve startup history, then establish a baseline for later faults.
+            try:
+                startup_errors = self.lora.getDeviceErrors()
+                logger.info(
+                    "[INIT] Device errors after calibration: 0x%04X; clearing startup history",
+                    startup_errors,
+                )
+                self.lora.clearDeviceErrors()
+                remaining_errors = self.lora.getDeviceErrors()
+                logger.log(
+                    logging.WARNING if remaining_errors else logging.INFO,
+                    "[INIT] Device errors after startup clear: 0x%04X",
+                    remaining_errors,
+                )
+            except Exception as exc:
+                logger.warning("[INIT] Could not establish device-error baseline: %s", exc)
+
             self.lora.setDio2RfSwitch(self.use_dio2_rf)
             time.sleep(self._RADIO_TIMING_DELAY)
             if self.use_dio2_rf:
