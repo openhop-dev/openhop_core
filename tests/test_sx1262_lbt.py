@@ -21,6 +21,8 @@ import pytest
 from openhop_core.hardware.sx1262_wrapper import SX1262Radio
 
 from .test_sx1262_wrapper_concurrency import (
+    IRQ_CAD_DETECTED,
+    IRQ_CAD_DONE,
     IRQ_CRC_ERR,
     IRQ_HEADER_ERR,
     IRQ_HEADER_VALID,
@@ -250,6 +252,83 @@ async def test_lbt_clear_channel_transmits_without_waiting(radio):
 
     assert success is True
     assert delays == []
+
+
+@pytest.mark.parametrize(
+    "sf,bw,symbols,tcxo,expected",
+    [
+        (8, 62500, None, False, 0.5),
+        (12, 62500, 8, False, 0.885584),
+        (12, 62500, 16, True, 1.682016),
+        (11, 62500, 16, False, 0.861008),
+        (12, 125000, 16, False, 0.861008),
+        (12, 31250, 16, True, 3.304032),
+    ],
+)
+async def test_lbt_cad_timeout_tracks_active_scan_settings(
+    radio, sf, bw, symbols, tcxo, expected
+):
+    """Slow CAD needs its symbol time, TCXO startup and bounded host margin."""
+    radio.spreading_factor = sf
+    radio.bandwidth = bw
+    radio._custom_cad_symbol_num = symbols
+    radio.use_dio3_tcxo = tcxo
+    radio.lora.TCXO_DELAY_5 = 0x0280  # 640 * 15.625us = 10ms
+    radio.perform_cad = AsyncMock(return_value=False)
+
+    success, _ = await radio._prepare_radio_for_tx()
+
+    assert success
+    assert radio.perform_cad.call_args.kwargs["timeout"] == pytest.approx(expected)
+    assert radio.perform_cad.call_args.kwargs["respect_tx_lock"] is False
+
+
+async def test_lbt_cad_timeout_recomputed_after_symbol_change(radio):
+    radio.spreading_factor = 12
+    radio.bandwidth = 62500
+    radio.set_custom_cad_symbol_num(16)
+    radio.perform_cad = AsyncMock(return_value=False)
+    await radio._prepare_radio_for_tx()
+    radio.set_custom_cad_symbol_num(2)
+    await radio._prepare_radio_for_tx()
+
+    timeouts = [call.kwargs["timeout"] for call in radio.perform_cad.await_args_list]
+    assert timeouts == pytest.approx([1.672016, 0.5])
+
+
+@pytest.mark.parametrize("deliver_irq", [True, False])
+async def test_lbt_slow_cad_completes_or_times_out_without_stalling(radio, deliver_irq):
+    """A >500ms CAD must finish; a missing completion must still release TX."""
+    radio.spreading_factor = 12
+    radio.bandwidth = 62500
+    radio.set_custom_cad_symbol_num(16)
+    radio.use_dio3_tcxo = True
+    radio.lora.TCXO_DELAY_5 = 0x0280
+    radio._gpio_manager._backend = "periphery"
+    radio.lbt_max_wait_seconds = 0.01
+    delivered = asyncio.Event()
+    timers = []
+
+    def complete():
+        _inject_irq(radio, IRQ_CAD_DONE | IRQ_CAD_DETECTED)
+        delivered.set()
+
+    def start_cad():
+        if deliver_irq:
+            timers.append(asyncio.get_running_loop().call_later(1.10, complete))
+
+    radio.lora.setCad.side_effect = start_cad
+    started = time.monotonic()
+    try:
+        success, _ = await asyncio.wait_for(radio._prepare_radio_for_tx(), 2.5)
+    finally:
+        for timer in timers:
+            timer.cancel()
+
+    assert success
+    assert delivered.is_set() is deliver_irq
+    assert time.monotonic() - started >= (1.10 if deliver_irq else 1.68)
+    radio.lora.setCad.assert_called_once()
 
 
 @pytest.mark.parametrize(

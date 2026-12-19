@@ -1211,6 +1211,16 @@ class SX1262Radio(LoRaRadio):
 
         return timeout_ms, driver_timeout
 
+    def _calculate_cad_timeout(self) -> float:
+        """Bound automatic CAD using SX1261/2 datasheet 6.1.5 and 13.3.6."""
+        symbols = self._custom_cad_symbol_num or 2
+        symbol_seconds = (2**self.spreading_factor) / self.bandwidth
+        scan_seconds = (symbols + 0.5) * symbol_seconds
+        tcxo_seconds = self.lora.TCXO_DELAY_5 * 15.625e-6 if self.use_dio3_tcxo else 0.0
+        # Semtech gives typical scan time, not a host deadline. Allow 50%
+        # plus 50ms for IRQ delivery/scheduling; preserve the old fast-scan floor.
+        return max(0.5, 1.5 * scan_seconds + tcxo_seconds + 0.05)
+
     def _prepare_packet_transmission(self, data_list: list, length: int) -> None:
         """Prepare radio for packet transmission"""
         self.lora.writeBuffer(0x00, data_list, length)
@@ -1263,7 +1273,9 @@ class SX1262Radio(LoRaRadio):
                 else:
                     scanned = True
                     cad_checks += 1
-                    channel_busy = await self.perform_cad(timeout=0.5, respect_tx_lock=False)
+                    channel_busy = await self.perform_cad(
+                        timeout=self._calculate_cad_timeout(), respect_tx_lock=False
+                    )
                 if not channel_busy:
                     outcome = "clear"
                     _trace("[LBT] Channel clear")
