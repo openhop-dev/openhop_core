@@ -14,7 +14,7 @@ import logging
 import struct
 import threading
 import time
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 
 from .protocol_constants import (
     AGC_INTERVAL_MAX_SEC,
@@ -335,6 +335,7 @@ class FrameRfControls:
         timeout: float,
         cancelled: Optional[threading.Event] = None,
         generation: Optional[int] = None,
+        permitted: Optional[Callable[[], bool]] = None,
     ) -> Optional[tuple[int, bytes]]:
         async with self._command_lock:
             if generation is None:
@@ -369,6 +370,10 @@ class FrameRfControls:
                     def write():
                         nonlocal sent
                         with self._rf_write_lock:
+                            # Leased sends can lose permission while waiting on the
+                            # command lock or executor. Never call out under _response_lock.
+                            if permitted is not None and not permitted():
+                                return
                             with self._response_lock:
                                 if (
                                     generation != self._rf_generation
