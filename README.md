@@ -87,14 +87,17 @@ For examples, see the [documentation](https://docs.openhop.dev/projects/openhop-
 - SPI interface enabled
 - Python 3.10+
 
-### Experimental TCP modem GFSK leases
+### Experimental USB and TCP modem GFSK leases
 
-Use a configured, connected `TCPLoRaRadio` with the matching preset-3 modem
+Use a configured `USBLoRaRadio` or `TCPLoRaRadio` with the matching preset-3 modem
 firmware. Its owner must suspend mesh traffic and competing radio controls
-first. `await radio.open_gfsk_rx()` is receive-only. For supported authenticated
+first. `await radio.open_gfsk_rx()` is receive-only. For duplex-capable
 modems, `await radio.open_gfsk_duplex()` explicitly requests TX/RX at 915 MHz.
 Check local RF rules before enabling TX. The driver uses the existing reader;
-never open a second connection to the same modem.
+never open a second connection to the same modem. TCP duplex requires a token.
+USB uses the configured serial handle and no TCP token. After disconnect,
+release and reacquire rather than reusing a session on a new connection.
+Native SX1262 SPI and CH341 bridges are not serial modems.
 
 ```python
 session = await radio.open_gfsk_rx()

@@ -16,6 +16,7 @@ import threading
 import time
 from typing import Callable, Dict, Optional
 
+from .gfsk import RECEIVE, ModemGfskSession
 from .protocol_constants import (
     AGC_INTERVAL_MAX_SEC,
     CMD_AGC_INTERVAL_RESP,
@@ -95,6 +96,7 @@ class FrameRfControls:
         self._rf_last_uptime: Optional[tuple[int, float]] = None
         self._rf_inflight_reply: Optional[int] = None
         self._rf_generation = 0
+        self._gfsk_session: Optional[ModemGfskSession] = None
         self._rf_restoring = False
         self._rf_reconnecting = False
         self._rf_restore_thread = None
@@ -113,6 +115,23 @@ class FrameRfControls:
         if value is None or not 0 <= value <= AGC_INTERVAL_MAX_SEC:
             return None
         return value
+
+    async def open_gfsk_rx(self) -> ModemGfskSession:
+        """Temporarily listen on the modem's 915 MHz preset using the existing worker."""
+        return await ModemGfskSession(self, duplex=False).open()
+
+    async def open_gfsk_duplex(self) -> ModemGfskSession:
+        """Explicitly request preset-3 TX/RX. No fallback to an RX-only lease."""
+        return await ModemGfskSession(self, duplex=True).open()
+
+    def _dispatch_gfsk(self, cmd: int, payload: bytes) -> bool:
+        """Consume GFSK events even outside leases; never forward them as LoRa."""
+        if cmd != RECEIVE:
+            return False
+        session = self._gfsk_session
+        if session is not None:
+            session.feed(payload)
+        return True
 
     def _rf_link_open(self) -> bool:
         if self._rf_reconnecting and self._rf_restore_thread is not threading.current_thread():

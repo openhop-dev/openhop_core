@@ -1,6 +1,7 @@
 """Use the real Core socket pump and actual wire frames, not a mocked transaction."""
 
 import asyncio
+import os
 import socket
 import struct
 import threading
@@ -100,6 +101,7 @@ class WirePeer:
     def __init__(self, caps=0x30):
         self.caps = caps
         self.flags = 3
+        self.expect_tx = True
         self.idle = struct.pack("<BBBBHH", 1, 0, 0, 1, 0, 0)
         self.cfg = struct.pack("<IIBBbHB", 910525000, 62500, 7, 5, 18, 18, 32)
         self.frames = []
@@ -134,7 +136,12 @@ class WirePeer:
             payload = rest[:-2]
             assert head + rest == w.build_frame(cmd, payload)
             self.frames.append((cmd, payload, asyncio.get_running_loop().time()))
-            if cmd == 0x14:
+            if cmd == 0x10:
+                self.cfg = payload
+                response = w.build_frame(0x12, self.cfg)
+            elif cmd == 0x20:
+                response = w.build_frame(0x21, bytes(48))
+            elif cmd == 0x14:
                 response = w.build_frame(0x15, struct.pack("<I", self.caps))
             elif cmd == 0x11:
                 response = w.build_frame(0x12, self.cfg)
@@ -143,7 +150,8 @@ class WirePeer:
             elif cmd in (0xA0, 0xA2):
                 if cmd == 0xA0:
                     self.cookie = payload[4:8]
-                    assert payload == struct.pack("<BBH", 1, 3, 30000) + self.cookie + b"\1"
+                    mode = b"\1" if self.expect_tx else b""
+                    assert payload == struct.pack("<BBH", 1, 3, 30000) + self.cookie + mode
                 else:
                     assert payload == self.cookie + struct.pack("<H", 30000)
                 response = w.build_frame(
@@ -164,9 +172,54 @@ class WirePeer:
         return [(p[4:], t) for cmd, p, t in self.frames if cmd == 0xA6]
 
 
+class SerialPeer(WirePeer):
+    """Real pyserial open, startup, configuration and reader against a PTY."""
+
+    async def __aenter__(self):
+        from openhop_core.hardware.usb_radio import USBLoRaRadio
+
+        self.master, self.slave = os.openpty()
+        self.loop = asyncio.get_running_loop()
+        self.reader = asyncio.StreamReader()
+        self.writer = self
+        self.loop.add_reader(self.master, self._read)
+        self.radio = USBLoRaRadio(port=os.ttyname(self.slave))
+        self.radio.set_event_loop(self.loop)
+        self.task = asyncio.create_task(self.serve())
+        try:
+            assert await asyncio.to_thread(self.radio.begin)
+        except BaseException:
+            await self.__aexit__(None, None, None)
+            raise
+        self.handle = self.radio._serial
+        self.worker = self.radio._rx_thread
+        return self
+
+    def _read(self):
+        self.reader.feed_data(os.read(self.master, 4096))
+
+    def write(self, frame):
+        assert os.write(self.master, frame) == len(frame)
+
+    async def drain(self):
+        await asyncio.sleep(0)
+
+    async def __aexit__(self, typ, value, tb):
+        await asyncio.to_thread(self.radio.cleanup)
+        self.loop.remove_reader(self.master)
+        self.reader.feed_eof()
+        os.close(self.master)
+        os.close(self.slave)
+        await asyncio.wait_for(self.task, 2)
+
+
+usb_only = pytest.mark.skipif(not hasattr(os, "openpty"), reason="requires a POSIX PTY")
+
+
 @pytest.mark.asyncio
-async def test_duplex_tx_captures_immediate_rx_and_paces():
-    async with WirePeer() as peer:
+@pytest.mark.parametrize("backend", [WirePeer, pytest.param(SerialPeer, marks=usb_only)])
+async def test_duplex_tx_captures_immediate_rx_and_paces(backend):
+    async with backend() as peer:
         lease = await peer.radio.open_gfsk_duplex()
         assert lease.duplex
         maximum = bytes(range(255))
@@ -349,3 +402,65 @@ async def test_restore_mismatch_never_reported_as_success():
         with pytest.raises(RuntimeError):
             await lease.transmit(b"X", tag=1)
         assert not p.sends
+
+
+@usb_only
+@pytest.mark.asyncio
+async def test_usb_rx_only_retains_reader_and_rejects_duplex_on_rx_firmware():
+    async with SerialPeer(0x10) as p:
+        p.flags = 1
+        p.expect_tx = False
+        lease = await p.radio.open_gfsk_rx()
+        with pytest.raises(RuntimeError, match="receive only"):
+            await lease.transmit(b"forbidden", tag=1)
+        assert await p.radio.send(b"blocked") is None
+        p.write(w.build_frame(0xA5, bytes(4) + b"\x50\x01a"))
+        p.write(w.build_frame(0xA5, p.cookie + b"\x50\x01b"))
+        assert await lease.receive(0.5) == (b"b", -40.0)
+        await lease.close()
+        with pytest.raises(RuntimeError, match="capabilities"):
+            await p.radio.open_gfsk_duplex()
+        assert p.radio._serial is p.handle and p.handle.is_open
+        assert p.radio._rx_thread is p.worker and p.worker.is_alive()
+        assert [cmd for cmd, _, _ in p.frames].count(0xA0) == 1
+        assert not p.sends
+
+
+@usb_only
+@pytest.mark.asyncio
+async def test_usb_reopen_fences_old_cookie_and_pending_writes():
+    async with SerialPeer() as p:
+        lease = await p.radio.open_gfsk_duplex()
+        r = p.radio
+        async with r._command_lock:
+            attempt = asyncio.create_task(lease.transmit(b"old", tag=1))
+            await asyncio.sleep(0)
+            r._rf_retire_link(preserve_pending=True)
+            r._rf_serial_reopened()
+        with pytest.raises(RuntimeError):
+            await attempt
+        with pytest.raises(RuntimeError):
+            await lease.receive(0.01)
+        with pytest.raises(RuntimeError):
+            await lease.close()
+        assert not p.sends
+        assert not any(cmd == 0xA3 for cmd, _, _ in p.frames)
+
+
+@usb_only
+@pytest.mark.asyncio
+async def test_usb_disconnect_during_command_wait_fences_tx_before_reopen():
+    async with SerialPeer() as p:
+        lease = await p.radio.open_gfsk_duplex()
+        async with p.radio._command_lock:
+            request = asyncio.create_task(lease.transmit(b"old", tag=1))
+            await asyncio.sleep(0)
+            # The reader clears this before retiring the old generation.
+            p.radio._connected_event.clear()
+        with pytest.raises(RuntimeError):
+            await request
+        assert not p.sends
+        with pytest.raises(RuntimeError):
+            await lease.close()
+        with pytest.raises(RuntimeError):
+            await p.radio.open_gfsk_rx()

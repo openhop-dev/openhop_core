@@ -1,4 +1,4 @@
-"""Exclusive RX and opt-in duplex GFSK leases on an established TCP modem link."""
+"""Exclusive RX and opt-in duplex GFSK leases on an established frame modem link."""
 
 import asyncio
 import queue
@@ -45,18 +45,21 @@ class ModemGfskSession:
         """Whether this borrow requested TX as well as RX."""
         return self._duplex
 
+    def _on_link(self) -> bool:
+        return (
+            self.radio._gfsk_session is self
+            and self.generation == self.radio._rf_generation
+            and self.radio._gfsk_ready(duplex=self.duplex)
+        )
+
     def _check(self):
-        if (
-            self.radio._gfsk_session is not self
-            or self.generation != self.radio._rf_generation
-            or not self.radio._rf_link_open()
-        ):
+        if not self._on_link():
             raise RuntimeError("Modem GFSK session is no longer on its original link")
 
     async def _request(self, cmd, data=b"", expect=STATE):
         self._check()
         reply = await self.radio._rf_transact_async(
-            cmd, data, expect, 2.0, generation=self.generation
+            cmd, data, expect, 2.0, generation=self.generation, permitted=self._on_link
         )
         self._check()
         if not reply or reply[0] != expect:
@@ -85,9 +88,9 @@ class ModemGfskSession:
             self._renew_at = before + 10
 
     async def open(self) -> "ModemGfskSession":
-        if self.duplex and not self.radio.token:
-            raise RuntimeError("Duplex requires an authenticated modem link")
         async with self.radio._tx_lock:
+            if not self.radio._gfsk_ready(duplex=self.duplex):
+                raise RuntimeError("GFSK requires a live modem and authenticated TCP for duplex")
             if self.radio._gfsk_session is not None or not self.radio._initialized:
                 raise RuntimeError("Modem unavailable or already borrowed")
             self.radio._gfsk_session = self
@@ -109,14 +112,15 @@ class ModemGfskSession:
                     await self.close()
                 except Exception:
                     # The caller must not report handback on an ambiguous link.
-                    self.radio._close_sock()
+                    if self.generation == self.radio._rf_generation:
+                        await asyncio.to_thread(self.radio.cleanup)
                 raise
 
     def feed(self, payload: bytes) -> None:
         """RX worker: filter before buffering; never feed a GFSK frame to LoRa."""
         if (
             self._entered
-            and self.generation == self.radio._rf_generation
+            and self._on_link()
             and 7 <= len(payload) <= 261
             and payload[:4] == self.cookie
             and payload[5] == len(payload) - 6
@@ -158,7 +162,7 @@ class ModemGfskSession:
 
             def may_write():
                 return (
-                    self.radio._gfsk_session is self
+                    self._on_link()
                     and time.monotonic() + 0.060 < self._expires
                     and (permitted is None or permitted())
                 )

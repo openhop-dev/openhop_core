@@ -40,7 +40,6 @@ import time
 from typing import Optional
 
 from .frame_rf_frontend import FrameRfControls
-from .gfsk import RECEIVE, ModemGfskSession
 from .protocol_constants import (
     CMD_AUTH,
     CMD_AUTH_OK,
@@ -165,7 +164,6 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
         # for the same response command (notably consecutive CAD updates), and
         # the response-event map supports only one waiter per command byte.
         self._command_lock = asyncio.Lock()
-        self._gfsk_session: Optional[ModemGfskSession] = None
 
         # Custom CAD thresholds. Set lazily by set_custom_cad_thresholds()
         # or perform_cad(det_peak=..., det_min=...); read by _reopen_socket
@@ -278,13 +276,8 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
             )
         return True
 
-    async def open_gfsk_rx(self) -> ModemGfskSession:
-        """Temporarily listen on the modem's 915 MHz preset using the existing worker."""
-        return await ModemGfskSession(self, duplex=False).open()
-
-    async def open_gfsk_duplex(self) -> ModemGfskSession:
-        """Explicitly request preset-3 TX/RX. No fallback to an RX-only lease."""
-        return await ModemGfskSession(self, duplex=True).open()
+    def _gfsk_ready(self, *, duplex: bool) -> bool:
+        return (not duplex or bool(self.token)) and self._rf_link_open()
 
     async def send(self, data: bytes) -> Optional[dict]:
         """Send a LoRa packet asynchronously with LBT (CAD)."""
@@ -959,10 +952,7 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
 
     def _dispatch_frame(self, cmd: int, payload: bytes):
         """Route a received frame."""
-        if cmd == RECEIVE:
-            session = self._gfsk_session
-            if session is not None:
-                session.feed(payload)
+        if self._dispatch_gfsk(cmd, payload):
             return
 
         if cmd == CMD_RX_PACKET:
