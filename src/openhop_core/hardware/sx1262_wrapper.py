@@ -1313,9 +1313,8 @@ class SX1262Radio(LoRaRadio):
                     _trace("[LBT] Channel clear")
                     break
             except Exception as e:
-                outcome = "exception"
-                logger.warning(f"[LBT] Channel check failed: {e}, proceeding with transmission")
-                break
+                channel_busy = True
+                logger.warning("[LBT] Channel check failed: %s; channel state is unknown", e)
 
             if time.monotonic() >= lbt_deadline:
                 # Keep TX bounded, but finish the current valid-header RX
@@ -1340,7 +1339,7 @@ class SX1262Radio(LoRaRadio):
                         logger.debug("[LBT] RX completion grace ended; proceeding with TX")
                 logger.warning(
                     f"[LBT] Budget exhausted ({self.lbt_max_wait_seconds:.1f}s) - "
-                    "forcing pending TX"
+                    "forcing pending TX (channel not confirmed clear)"
                 )
                 break
 
@@ -1357,7 +1356,7 @@ class SX1262Radio(LoRaRadio):
                 # IRQ flags and drop to standby — aborting the very reception
                 # that set the latch, with no terminal IRQ left to clear it.
                 await self._restore_rx_mode()
-            logger.debug(f"[LBT] Channel busy - retrying in {delay_ms:.0f}ms")
+            logger.debug(f"[LBT] Deferring TX - retrying in {delay_ms:.0f}ms")
             await asyncio.sleep(delay_ms / 1000.0)
 
         # Committing to TX aborts any reception still in progress, so its
@@ -2235,7 +2234,7 @@ class SX1262Radio(LoRaRadio):
                             "timestamp": time.time(),
                             "error": "cad_waited_for_tx_lock_timeout",
                         }
-                    return False
+                    raise TimeoutError("CAD could not acquire the TX lock")
 
             await self._drain_pending_rx_irq_before_buffer_reuse()
             # Critical sequence to prevent interrupt race conditions during CAD
@@ -2311,66 +2310,67 @@ class SX1262Radio(LoRaRadio):
                 f"[CAD] Operation started - checking channel with peak={det_peak}, min={det_min}"
             )
 
+            current_irq = None
             try:
                 await asyncio.wait_for(self._cad_event.wait(), timeout=timeout)
-                self._cad_event.clear()
-
-                # Use CAD results stored by interrupt handler (avoids race condition)
-                irq = self._last_cad_irq_status
-                detected = self._last_cad_detected
-                cad_done = bool(irq & self.lora.IRQ_CAD_DONE)
-
-                _trace(f"[CAD] Scan completed - IRQ status: 0x{irq:04X}")
-
-                if detected:
-                    _trace("[CAD] BUSY - channel activity detected")
-                else:
-                    _trace("[CAD] CLEAR - no channel activity detected")
-
-                # Clear hardware IRQ status
-                current_irq = self.lora.getIrqStatus()
-                if current_irq != 0:
-                    self.lora.clearIrqStatus(current_irq)
-
-                if calibration:
-                    return {
-                        "frequency": self.frequency,
-                        "sf": self.spreading_factor,
-                        "bw": self.bandwidth,
-                        "det_peak": det_peak,
-                        "det_min": det_min,
-                        "cad_symbol_num": cad_symbol_num,
-                        "detected": detected,
-                        "cad_done": cad_done,
-                        "timestamp": time.time(),
-                        "irq_status": irq,
-                    }
-                else:
-                    return detected
-
             except asyncio.TimeoutError:
-                _trace("[CAD] Timed out - assuming clear")
+                # Only the event wait belongs to this timeout handler. A BUSY
+                # timeout from a subsequent SPI read must remain a hardware error.
                 irq = self.lora.getIrqStatus()
-                if irq != 0:
-                    _trace(f"[CAD] Timeout but IRQ status: 0x{irq:04X}")
-                    self.lora.clearIrqStatus(irq)
+                current_irq = irq
+                if irq == 0xFFFF or not irq & self.lora.IRQ_CAD_DONE:
+                    if irq != 0:
+                        self.lora.clearIrqStatus(irq)
+                    if calibration:
+                        return {
+                            "frequency": self.frequency,
+                            "sf": self.spreading_factor,
+                            "bw": self.bandwidth,
+                            "det_peak": det_peak,
+                            "det_min": det_min,
+                            "cad_symbol_num": cad_symbol_num,
+                            "detected": False,
+                            "cad_done": False,
+                            "timestamp": time.time(),
+                            "irq_status": irq,
+                            "timeout": True,
+                        }
+                    raise TimeoutError("CAD scan did not complete before timeout")
+                _trace(f"[CAD] Completion found after missed event - IRQ status: 0x{irq:04X}")
+            else:
+                self._cad_event.clear()
+                irq = self._last_cad_irq_status
 
-                if calibration:
-                    return {
-                        "frequency": self.frequency,
-                        "sf": self.spreading_factor,
-                        "bw": self.bandwidth,
-                        "det_peak": det_peak,
-                        "det_min": det_min,
-                        "cad_symbol_num": cad_symbol_num,
-                        "detected": False,
-                        "cad_done": False,
-                        "timestamp": time.time(),
-                        "irq_status": irq,
-                        "timeout": True,
-                    }
-                else:
-                    return False
+            if irq == 0xFFFF or not irq & self.lora.IRQ_CAD_DONE:
+                raise RuntimeError(f"CAD completion not confirmed: IRQ 0x{irq:04X}")
+            detected = bool(irq & self.lora.IRQ_CAD_DETECTED)
+            _trace(f"[CAD] Scan completed - IRQ status: 0x{irq:04X}")
+            _trace(
+                "[CAD] BUSY - channel activity detected"
+                if detected
+                else "[CAD] CLEAR - no channel activity detected"
+            )
+
+            # Preserve the normal IRQ clear; a late result was already read above.
+            if current_irq is None:
+                current_irq = self.lora.getIrqStatus()
+            if current_irq != 0:
+                self.lora.clearIrqStatus(current_irq)
+
+            if calibration:
+                return {
+                    "frequency": self.frequency,
+                    "sf": self.spreading_factor,
+                    "bw": self.bandwidth,
+                    "det_peak": det_peak,
+                    "det_min": det_min,
+                    "cad_symbol_num": cad_symbol_num,
+                    "detected": detected,
+                    "cad_done": True,
+                    "timestamp": time.time(),
+                    "irq_status": irq,
+                }
+            return detected
 
         except Exception as e:
             logger.error(f"[CAD] Scan failed: {e}")
@@ -2388,7 +2388,7 @@ class SX1262Radio(LoRaRadio):
                     "error": str(e),
                 }
             else:
-                return False
+                raise
         finally:
             try:
                 self.lora.clearIrqStatus(0xFFFF)

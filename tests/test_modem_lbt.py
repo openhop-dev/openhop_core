@@ -10,15 +10,22 @@ and the send fails without forcing when the modem keeps refusing.
 """
 
 import asyncio
+import logging
 import struct
 import time
 from unittest.mock import AsyncMock, Mock
 
+import pytest
+
 from openhop_core.hardware.protocol_constants import (
+    CMD_CAD_REQUEST,
+    CMD_CAD_RESP,
     CMD_ERROR,
     CMD_RX_START,
+    CMD_RX_STARTED,
     CMD_TX_DONE,
     CMD_TX_REQUEST,
+    ERR_CAD_FAILED,
     ERR_CHANNEL_BUSY,
 )
 from openhop_core.hardware.tcp_radio import TCPLoRaRadio
@@ -108,6 +115,66 @@ async def test_tcp_busy_error_dispatch_wakes_tx_waiter():
 
 
 # ─── time-bounded host-side CAD loop ─────────────────────────────────
+
+
+@pytest.mark.parametrize("factory", [_usb_radio, _tcp_radio])
+async def test_lbt_retries_real_cad_error_response_before_tx(factory, caplog):
+    radio = factory()
+    radio._event_loop = asyncio.get_running_loop()
+    commands = []
+
+    def write_and_respond(frame):
+        cmd = frame[1]
+        commands.append(cmd)
+        if cmd == CMD_CAD_REQUEST:
+            if commands.count(CMD_CAD_REQUEST) == 1:
+                radio._dispatch_frame(CMD_ERROR, bytes([ERR_CAD_FAILED]))
+            else:
+                radio._dispatch_frame(CMD_CAD_RESP, b"\x00")
+        elif cmd == CMD_TX_REQUEST:
+            radio._dispatch_frame(CMD_TX_DONE, TX_DONE_PAYLOAD)
+        elif cmd == CMD_RX_START:
+            radio._dispatch_frame(CMD_RX_STARTED, b"")
+        return len(frame)
+
+    if isinstance(radio, USBLoRaRadio):
+        radio._serial = Mock()
+        radio._serial.is_open = True
+        radio._serial.write = Mock(side_effect=write_and_respond)
+        radio._connected_event.set()
+    else:
+        radio._sock = Mock()
+        radio._sock_write = Mock(side_effect=write_and_respond)
+
+    with caplog.at_level(logging.DEBUG, logger=type(radio).__name__):
+        result = await radio.send(b"payload")
+
+    assert result is not None
+    assert commands == [CMD_CAD_REQUEST, CMD_CAD_REQUEST, CMD_TX_REQUEST, CMD_RX_START]
+    assert len(result["lbt_backoff_delays_ms"]) == 1
+    assert any("outcome=clear" in r.getMessage() for r in caplog.records)
+    assert not any("assuming clear" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("factory", [_usb_radio, _tcp_radio])
+async def test_lbt_cad_failures_retry_until_existing_forced_deadline(factory, caplog):
+    radio = factory()
+    radio._perform_cad = AsyncMock(side_effect=RuntimeError("CAD failed"))
+    calls = _script_modem(radio, [TX_DONE_PAYLOAD])
+
+    started = time.monotonic()
+    with caplog.at_level(logging.DEBUG, logger=type(radio).__name__):
+        result = await radio.send(b"payload")
+    elapsed = time.monotonic() - started
+
+    assert result is not None
+    assert calls["tx"] == 1
+    assert radio._perform_cad.await_count > 5
+    assert 0.4 <= elapsed <= 2.0
+    assert result["lbt_backoff_delays_ms"]
+    assert all(c.kwargs["timeout"] <= radio.lbt_max_wait_seconds
+               for c in radio._perform_cad.await_args_list)
+    assert any("outcome=forced" in r.getMessage() for r in caplog.records)
 
 
 async def test_usb_lbt_budget_is_time_bounded():

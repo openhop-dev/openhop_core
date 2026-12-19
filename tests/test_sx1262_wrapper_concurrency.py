@@ -937,9 +937,14 @@ class TestTransmissionLifecycle:
                 await radio._tx_lock.acquire()
             elif phase == "cad_error":
                 mock_lora.setCad.side_effect = RuntimeError("CAD SPI failure")
-            assert (
-                await radio.perform_cad(timeout=0.1, respect_tx_lock=phase != "cad_locked") is False
-            )
+            if phase == "cad_error":
+                with pytest.raises(RuntimeError, match="CAD SPI failure"):
+                    await radio.perform_cad(timeout=0.1)
+            else:
+                assert (
+                    await radio.perform_cad(timeout=0.1, respect_tx_lock=phase != "cad_locked")
+                    is False
+                )
 
         # Exact clear values AND placement relative to SetRx remain unchanged.
         sequence = [c for c in commands if c[0] in (0x02, 0x82)]
@@ -1144,15 +1149,16 @@ class TestCADAndLBT:
         result = await radio.perform_cad(timeout=1.0)
         assert result is True
 
-    async def test_perform_cad_timeout_returns_false(self, radio, mock_lora):
-        """CAD that never fires its event must be treated as channel-clear."""
+    async def test_perform_cad_timeout_is_not_channel_clear(self, radio, mock_lora):
+        """A scan without completion cannot confirm that the channel is clear."""
         mock_lora.getIrqStatus.return_value = IRQ_NONE
-        result = await radio.perform_cad(timeout=0.05)
-        assert result is False
+        with pytest.raises(TimeoutError, match="CAD"):
+            await radio.perform_cad(timeout=0.05)
 
     async def test_perform_cad_always_restores_rx_mode(self, radio, mock_lora):
         mock_lora.getIrqStatus.return_value = IRQ_NONE
-        await radio.perform_cad(timeout=0.05)
+        with pytest.raises(TimeoutError):
+            await radio.perform_cad(timeout=0.05)
         mock_lora.request.assert_called_with(mock_lora.RX_CONTINUOUS)
 
     async def test_perform_cad_calibration_mode_returns_dict(self, radio):
@@ -1204,10 +1210,46 @@ class TestCADAndLBT:
         assert "error" in result
         assert "cad_symbol_num must be one of" in result["error"]
 
-    async def test_perform_cad_exception_returns_false(self, radio, mock_lora):
+    async def test_perform_cad_exception_is_not_channel_clear(self, radio, mock_lora):
         mock_lora.setStandby.side_effect = RuntimeError("hardware fault")
-        result = await radio.perform_cad(timeout=0.1)
-        assert result is False
+        with pytest.raises(RuntimeError, match="hardware fault"):
+            await radio.perform_cad(timeout=0.1)
+
+    @pytest.mark.parametrize("detected", [False, True])
+    @pytest.mark.parametrize("calibration", [False, True])
+    async def test_perform_cad_recovers_completed_irq_after_missing_event(
+        self, radio, mock_lora, detected, calibration
+    ):
+        irq = IRQ_CAD_DONE | (IRQ_CAD_DETECTED if detected else 0)
+        mock_lora.getIrqStatus.side_effect = [0, irq, 0]
+        result = await radio.perform_cad(timeout=0.001, calibration=calibration)
+        if calibration:
+            assert result["cad_done"] is True
+            assert result["detected"] is detected
+            assert not result.get("timeout")
+        else:
+            assert result is detected
+
+    @pytest.mark.parametrize("irq", [0, IRQ_CAD_DETECTED, 0xFFFF])
+    async def test_perform_cad_rejects_unconfirmed_completion(self, radio, irq):
+        arm_cad_completion(radio, detected=False, irq_status=irq)
+        with pytest.raises(RuntimeError, match="CAD"):
+            await radio.perform_cad(timeout=0.05)
+
+    @pytest.mark.parametrize("calibration", [False, True])
+    async def test_perform_cad_spi_timeout_is_not_an_event_wait_timeout(
+        self, radio, mock_lora, calibration
+    ):
+        arm_cad_completion(radio, detected=True)
+        mock_lora.getIrqStatus.side_effect = [0, TimeoutError("BUSY command 0x12"), 0]
+        if calibration:
+            result = await radio.perform_cad(timeout=0.05, calibration=True)
+            assert "BUSY" in result["error"]
+            assert not result.get("timeout")
+        else:
+            with pytest.raises(TimeoutError, match="BUSY"):
+                await radio.perform_cad(timeout=0.05)
+        assert mock_lora.getIrqStatus.call_count == 2
 
     async def test_perform_cad_exception_calibration_returns_dict_with_error(
         self, radio, mock_lora
@@ -1257,12 +1299,16 @@ class TestCADAndLBT:
 
     async def test_lbt_cad_exception_proceeds_with_tx(self, radio, mock_lora):
         radio.perform_cad = AsyncMock(side_effect=RuntimeError("CAD broken"))
+        radio.lbt_max_wait_seconds = 0.05
+        radio.lbt_retry_interval_ms = 10
         mock_lora.getIrqStatus.return_value = IRQ_TX_DONE
         radio._wait_for_transmission_complete = AsyncMock(return_value=True)
         radio._finalize_transmission = MagicMock()
 
         result = await radio.send(b"data")
         assert result is not None
+        assert result["lbt_attempts"] > 0
+        assert result["lbt_channel_busy"] is True
         mock_lora.setTx.assert_called_once()
 
     async def test_lbt_backoff_delays_are_positive(self, radio, mock_lora):
@@ -1963,6 +2009,7 @@ class TestEventOrdering:
             side_effect=_drain_spy
         )
         mock_lora.getIrqStatus.return_value = IRQ_NONE
+        arm_cad_completion(radio, detected=False)
 
         result = await radio.perform_cad(timeout=0.05)
         assert result is False
@@ -2011,9 +2058,9 @@ class TestEventOrdering:
         radio._cad_event.set()  # stale
         # CAD will timeout because we never fire a new event
         mock_lora.getIrqStatus.return_value = IRQ_NONE
-        result = await radio.perform_cad(timeout=0.05)
-        # Timeout → False; if stale event were used, this might succeed prematurely
-        assert result is False
+        with pytest.raises(TimeoutError):
+            await radio.perform_cad(timeout=0.05)
+        assert not radio._cad_event.is_set()
 
 
 # ===========================================================================
@@ -3649,7 +3696,8 @@ class TestCoverageGapBranches:
         radio._gpio_manager.read_pin.return_value = True
         mock_lora.getIrqStatus.return_value = 0
         with caplog.at_level(logging.WARNING, logger="SX1262_wrapper"):
-            await radio.perform_cad(timeout=0.05)
+            with pytest.raises(TimeoutError):
+                await radio.perform_cad(timeout=0.05)
         assert any("IRQ pin stuck HIGH" in r.getMessage() for r in caplog.records)
 
     async def test_perform_cad_success_clears_nonzero_current_irq(
@@ -3657,15 +3705,15 @@ class TestCoverageGapBranches:
     ):
         # existing_irq=0, current_irq(after completion)=0x0020
         mock_lora.getIrqStatus.side_effect = [0, 0x0020]
-        arm_cad_completion(radio, detected=True, irq_status=IRQ_CAD_DONE)
+        arm_cad_completion(radio, detected=True, irq_status=IRQ_CAD_DONE | IRQ_CAD_DETECTED)
         assert await radio.perform_cad(timeout=1.0) is True
         assert any(c.args == (0x0020,) for c in mock_lora.clearIrqStatus.call_args_list)
 
     async def test_perform_cad_timeout_clears_nonzero_irq(self, radio, mock_lora):
         # existing_irq=0, timeout irq check=0x0040
         mock_lora.getIrqStatus.side_effect = [0, 0x0040]
-        result = await radio.perform_cad(timeout=0.05)
-        assert result is False
+        with pytest.raises(TimeoutError):
+            await radio.perform_cad(timeout=0.05)
         assert any(c.args == (0x0040,) for c in mock_lora.clearIrqStatus.call_args_list)
 
     def test_cleanup_handles_rx_task_done_check_exception(self, radio):

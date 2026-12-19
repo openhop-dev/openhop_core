@@ -313,30 +313,31 @@ class USBLoRaRadio(_RadioBase, FrameRfControls):
                         outcome = "forced"
                         logger.warning(
                             f"[LBT] Budget exhausted ({self.lbt_max_wait_seconds:.1f}s) - "
-                            "channel still busy, transmitting anyway"
+                            "channel not confirmed clear, transmitting anyway"
                         )
                         break
+                    cad_failed = False
                     try:
                         cad_checks += 1
                         channel_busy = await self._perform_cad(timeout=min(1.0, remaining))
                     except Exception as e:
-                        outcome = "exception"
-                        logger.warning(
-                            f"[LBT] Channel check failed: {e}, proceeding with transmission"
-                        )
-                        break
+                        cad_failed = True
+                        channel_busy = True
+                        logger.warning(f"[LBT] Channel check failed: {e}, retrying within budget")
                     if not channel_busy:
+                        outcome = "clear"
                         break
                     if time.monotonic() >= lbt_deadline:
                         outcome = "forced"
                         logger.warning(
                             f"[LBT] Budget exhausted ({self.lbt_max_wait_seconds:.1f}s) - "
-                            "channel still busy, transmitting anyway"
+                            "channel not confirmed clear, transmitting anyway"
                         )
                         break
                     delay_ms = self._lbt_retry_delay_ms(lbt_deadline)
                     lbt_backoff_delays.append(round(delay_ms))
-                    logger.debug(f"[LBT] Channel busy - retrying in {delay_ms:.0f}ms")
+                    reason = "Channel check failed" if cad_failed else "Channel busy"
+                    logger.debug(f"[LBT] {reason} - retrying in {delay_ms:.0f}ms")
                     await asyncio.sleep(delay_ms / 1000.0)
 
             # ── Transmit ─────────────────────────────────────
@@ -1224,7 +1225,7 @@ class USBLoRaRadio(_RadioBase, FrameRfControls):
                     self._response_data.pop(expect_cmd, None)
 
     async def _perform_cad(self, timeout: float = 1.0) -> bool:
-        """Perform Channel Activity Detection. Returns True if busy."""
+        """Return whether CAD detected activity; raise if no scan result is available."""
         resp = await self._send_command(
             CMD_CAD_REQUEST,
             b"",
@@ -1239,9 +1240,7 @@ class USBLoRaRadio(_RadioBase, FrameRfControls):
                 else "[CAD] CLEAR - no channel activity detected"
             )
             return busy
-        else:
-            logger.warning("[CAD] No response - assuming clear")
-            return False
+        raise RuntimeError("CAD response missing or empty")
 
     # ── Config setters (for runtime reconfiguration) ──────────
 

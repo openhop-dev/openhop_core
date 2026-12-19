@@ -20,6 +20,27 @@ def _make_radio(radio_cls):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("radio_cls", [TCPLoRaRadio, USBLoRaRadio])
+@pytest.mark.parametrize("response", [None, b""])
+async def test_missing_cad_response_is_not_a_clear_channel(radio_cls, response):
+    radio = _make_radio(radio_cls)
+    radio._send_command = AsyncMock(return_value=response)
+
+    with pytest.raises(RuntimeError, match="CAD.*response"):
+        await radio.perform_cad()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("radio_cls", [TCPLoRaRadio, USBLoRaRadio])
+@pytest.mark.parametrize("response,busy", [(b"\x00", False), (b"\x01", True)])
+async def test_valid_cad_response_preserves_busy_result(radio_cls, response, busy):
+    radio = _make_radio(radio_cls)
+    radio._send_command = AsyncMock(return_value=response)
+
+    assert await radio.perform_cad() is busy
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("radio_cls", [TCPLoRaRadio, USBLoRaRadio])
 async def test_modem_cad_accepts_symbol_count_and_programs_firmware(radio_cls):
     radio = _make_radio(radio_cls)
     radio._send_command = AsyncMock(return_value=b"\x01")

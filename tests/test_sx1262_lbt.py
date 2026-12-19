@@ -14,6 +14,7 @@ Two properties are under test:
 
 import asyncio
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -75,6 +76,42 @@ def _inject_irq(radio, irq_flags: int) -> None:
 
 
 # ─── is_receiving_packet: software latch lifecycle ───────────────────
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_cad_errors_consume_existing_lbt_budget(radio, caplog, persistent):
+    """Unknown scans retry; only a real clear result or the existing deadline allows TX."""
+    now = 0.0
+
+    async def sleep(delay):
+        nonlocal now
+        now += delay
+
+    radio._gpio_manager._backend = "periphery"
+    radio.lbt_max_wait_seconds = 0.05
+    radio._restore_rx_mode = AsyncMock()
+    error = RuntimeError("CAD failed")
+    radio.perform_cad = AsyncMock(side_effect=error if persistent else [error, False])
+    clock = SimpleNamespace(monotonic=lambda: now)
+    with (
+        patch("openhop_core.hardware.sx1262_wrapper.time", clock),
+        patch("openhop_core.hardware.sx1262_wrapper.asyncio.sleep", sleep),
+        patch("openhop_core.hardware.sx1262_wrapper.random.uniform", return_value=1.0),
+        caplog.at_level(5, logger="SX1262_wrapper"),
+    ):
+        success, delays = await radio._prepare_radio_for_tx()
+    assert success is True
+    assert delays
+    assert radio._restore_rx_mode.await_count == len(delays)
+    if persistent:
+        assert now == pytest.approx(0.05)
+        assert sum(delays) == 50
+        assert any("outcome=forced" in r.message for r in caplog.records)
+        assert not any("outcome=clear" in r.message for r in caplog.records)
+    else:
+        assert radio.perform_cad.await_count == 2
+        assert delays == [20]
+        assert any("outcome=clear" in r.message for r in caplog.records)
 
 
 async def test_preamble_irq_latches_reception_in_progress(radio):
