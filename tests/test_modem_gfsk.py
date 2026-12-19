@@ -464,3 +464,15 @@ async def test_usb_disconnect_during_command_wait_fences_tx_before_reopen():
             await lease.close()
         with pytest.raises(RuntimeError):
             await p.radio.open_gfsk_rx()
+
+
+@pytest.mark.asyncio
+async def test_inventory_capabilities_are_non_probing_and_generation_bound():
+    async with WirePeer(0x10) as p:
+        assert p.radio.cached_gfsk_caps() is None and not p.frames
+        with pytest.raises(RuntimeError, match="capabilities"):
+            await p.radio.open_gfsk_duplex()
+        assert p.radio.cached_gfsk_caps() == 0x10
+        p.radio._rf_retire_link()
+        assert p.radio.cached_gfsk_caps() is None
+        assert len(p.frames) == 1

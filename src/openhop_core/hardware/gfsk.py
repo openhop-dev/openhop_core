@@ -96,6 +96,10 @@ class ModemGfskSession:
             self.radio._gfsk_session = self
             try:
                 caps = await self._request(w.CMD_GET_RF_CAPS, expect=w.CMD_RF_CAPS_RESP)
+                if len(caps) == 4:
+                    with self.radio._response_lock:
+                        if self.generation == self.radio._rf_generation:
+                            self.radio._rf_caps = int.from_bytes(caps, "little")
                 mask = 0x30 if self.duplex else 0x10
                 if len(caps) != 4 or caps[0] & mask != mask:
                     raise RuntimeError("Modem lacks requested GFSK capabilities")

@@ -87,6 +87,17 @@ For examples, see the [documentation](https://docs.openhop.dev/projects/openhop-
 - SPI interface enabled
 - Python 3.10+
 
+### RF Fabric reservations
+
+`token = await stack.fabric.reserve_radio(radio_id, pause_all=False)` fences
+mesh RX and TX and drains in-flight sends for that ID on the fabric event loop.
+Bound the wait with `asyncio.wait_for`. An explicit, selected or default send
+to a paused radio returns `None`; no fallback route is selected. Other IDs keep
+operating unless `pause_all=True`. Only one reservation may exist. After verifying
+hardware restoration, call `stack.fabric.return_radio(token, radio)` with the
+original or replacement endpoint. Keep the reservation if recovery is uncertain.
+The caller must manage exclusive physical access, credentials and deadlines.
+
 ### Experimental USB and TCP modem GFSK leases
 
 Use a configured `USBLoRaRadio` or `TCPLoRaRadio` with the matching preset-3 modem

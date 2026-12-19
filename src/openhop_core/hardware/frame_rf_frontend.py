@@ -467,6 +467,11 @@ class FrameRfControls:
             return None
         return reply[1][0]
 
+    def cached_gfsk_caps(self) -> Optional[int]:
+        """Return advertised GFSK flags or None without starting a transaction."""
+        with self._response_lock:
+            return None if self._rf_caps is None else self._rf_caps & 0x30
+
     def get_rf_caps(self) -> int:
         if self._rf_caps is not None:
             return self._rf_caps
@@ -641,6 +646,7 @@ class FrameRfControls:
     def _rf_retire_waiters(self, preserve_pending: bool) -> None:
         with self._response_lock:
             self._rf_generation += 1
+            self._rf_caps = None
             if preserve_pending:
                 cmd = self._rf_inflight_reply
                 if (
