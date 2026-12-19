@@ -21,9 +21,12 @@ import pytest
 from openhop_core.hardware.sx1262_wrapper import SX1262Radio
 
 from .test_sx1262_wrapper_concurrency import (
+    IRQ_CRC_ERR,
+    IRQ_HEADER_ERR,
     IRQ_HEADER_VALID,
     IRQ_PREAMBLE_DETECTED,
     IRQ_RX_DONE,
+    IRQ_TIMEOUT,
     _make_mock_gpio,
     _make_mock_lora,
 )
@@ -247,6 +250,83 @@ async def test_lbt_clear_channel_transmits_without_waiting(radio):
 
     assert success is True
     assert delays == []
+
+
+@pytest.mark.parametrize(
+    "terminal_irq", [IRQ_RX_DONE, IRQ_RX_DONE | IRQ_CRC_ERR, IRQ_HEADER_ERR, IRQ_TIMEOUT]
+)
+async def test_lbt_deadline_allows_current_valid_header_to_end(radio, terminal_irq):
+    """Do not abort a valid-header reception when the ordinary LBT budget ends."""
+    radio.lbt_max_wait_seconds = 0.04
+    radio._max_reception_seconds = lambda: 0.4
+    radio.perform_cad = AsyncMock(return_value=True)
+    radio.lora.getRxBufferStatus.return_value = (4, 0)
+    radio.lora.readBuffer.return_value = list(b"test")
+    radio.lora.readRegister.return_value = (radio.RX_HEADER_CRC_ON,)
+    received = []
+    radio.rx_callback = received.append
+    ended = asyncio.Event()
+    premature_standby = []
+    radio.lora.setStandby.side_effect = lambda *_: premature_standby.append(not ended.is_set())
+    _inject_irq(radio, IRQ_HEADER_VALID)
+
+    async def finish():
+        await asyncio.sleep(0.08)
+        _inject_irq(radio, terminal_irq)
+        ended.set()
+
+    finisher = asyncio.create_task(finish())
+    try:
+        success, _ = await asyncio.wait_for(radio._prepare_radio_for_tx(), 1.0)
+        await finisher
+    finally:
+        finisher.cancel()
+        await asyncio.gather(finisher, return_exceptions=True)
+
+    assert success
+    assert premature_standby and not any(premature_standby)
+    assert received == ([b"test"] if terminal_irq == IRQ_RX_DONE else [])
+
+
+async def test_lbt_stuck_valid_header_still_reaches_tx(radio):
+    """A lost RX terminal interrupt gets one finite airtime allowance."""
+    radio.lbt_max_wait_seconds = 0.04
+    radio._max_reception_seconds = lambda: 0.12
+    radio.perform_cad = AsyncMock(return_value=True)
+    radio._wait_for_transmission_complete = AsyncMock(return_value=True)
+    radio._finalize_transmission = lambda: None
+    _inject_irq(radio, IRQ_HEADER_VALID)
+    started = time.monotonic()
+
+    await asyncio.wait_for(radio.send(b"outgoing"), 0.6)
+
+    assert 0.11 <= time.monotonic() - started < 0.6
+    radio.lora.setTx.assert_called_once()
+
+
+async def test_lbt_new_header_cannot_renew_completion_grace(radio):
+    """Back-to-back traffic cannot turn a one-packet grace into endless RX."""
+    radio.lbt_max_wait_seconds = 0.04
+    radio._max_reception_seconds = lambda: 0.4
+    radio.perform_cad = AsyncMock(return_value=True)
+    changed = asyncio.Event()
+    _inject_irq(radio, IRQ_HEADER_VALID)
+
+    async def replace_reception():
+        await asyncio.sleep(0.08)
+        _inject_irq(radio, IRQ_RX_DONE | IRQ_CRC_ERR)
+        _inject_irq(radio, IRQ_HEADER_VALID)
+        changed.set()
+
+    replacement = asyncio.create_task(replace_reception())
+    try:
+        success, _ = await asyncio.wait_for(radio._prepare_radio_for_tx(), 0.25)
+        assert changed.is_set()
+        assert success
+        assert radio._rx_header_at == 0.0
+    finally:
+        replacement.cancel()
+        await asyncio.gather(replacement, return_exceptions=True)
 
 
 # ─── TX commit clears the reception latch ────────────────────────────

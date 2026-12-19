@@ -1274,13 +1274,29 @@ class SX1262Radio(LoRaRadio):
                 break
 
             if time.monotonic() >= lbt_deadline:
-                # Busy for the whole budget: past this point the likeliest
-                # cause is a radio wedged in a bad state, and refusing forever
-                # would stall the TX queue. Mirrors MeshCore forcing the send
-                # once getCADFailMaxDuration() elapses.
+                # Keep TX bounded, but finish the current valid-header RX
+                # before forcing standby (SX1261/2 datasheet 8.5, 13.1.5).
+                # Capture one header and its airtime bound: new traffic must
+                # not renew the allowance and hold TX indefinitely.
+                if self._rx_header_at > 0 and self.is_receiving_packet():
+                    header_at = self._rx_header_at
+                    rx_deadline = header_at + self._max_reception_seconds()
+                    logger.debug(
+                        "[LBT] RX completion grace: remaining=%.0fms",
+                        max(0.0, rx_deadline - time.monotonic()) * 1000,
+                    )
+                    while self._rx_header_at == header_at:
+                        remaining = rx_deadline - time.monotonic()
+                        if remaining <= 0:
+                            logger.warning("[LBT] RX completion grace expired; forcing TX")
+                            break
+                        # IRQs update the latch; no SPI polling or RX re-arm.
+                        await asyncio.sleep(min(0.01, remaining))
+                    else:
+                        logger.debug("[LBT] RX completion grace ended; proceeding with TX")
                 logger.warning(
                     f"[LBT] Budget exhausted ({self.lbt_max_wait_seconds:.1f}s) - "
-                    "channel still busy, transmitting anyway"
+                    "forcing pending TX"
                 )
                 break
 
