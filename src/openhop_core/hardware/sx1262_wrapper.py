@@ -1426,9 +1426,20 @@ class SX1262Radio(LoRaRadio):
         next_poll = start_time
 
         while True:
+            # A busy event loop can resume after the deadline even though the
+            # IRQ handler has already recorded and cleared TX_DONE.
+            if self._tx_done_event.is_set():
+                return True
+
             elapsed = time.time() - start_time
             remaining = timeout_seconds - elapsed
             if remaining <= 0:
+                # The GPIO callback may still be queued. Check the chip before
+                # declaring failure, without accepting a 0xFFFF SPI read glitch.
+                irq = self.lora.getIrqStatus()
+                if irq != 0xFFFF and irq & self.lora.IRQ_TX_DONE:
+                    logger.debug("[TX] TX_DONE detected at completion deadline")
+                    return True
                 logger.error("[TX] Completion timeout - no interrupt received")
                 await self._handle_transmission_timeout(timeout_seconds, start_time)
                 return False

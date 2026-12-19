@@ -777,6 +777,29 @@ class TestTransmissionLifecycle:
         result = await radio._wait_for_transmission_complete(1.0)
         assert result is True
 
+    @pytest.mark.parametrize(
+        "completion_event,irq,expected",
+        [
+            (True, IRQ_NONE, True),
+            (False, IRQ_TX_DONE, True),
+            (False, IRQ_NONE, False),
+            (False, 0xFFFF, False),
+        ],
+    )
+    async def test_tx_completion_survives_delayed_event_loop(
+        self, radio, mock_lora, completion_event, irq, expected
+    ):
+        """An elapsed deadline must not discard a recorded hardware completion."""
+        if completion_event:
+            radio._tx_done_event.set()
+        mock_lora.getIrqStatus.return_value = irq
+        clock = SimpleNamespace(time=Mock(side_effect=[10.0, 11.0]))
+
+        with patch("openhop_core.hardware.sx1262_wrapper.time", clock):
+            result = await radio._wait_for_transmission_complete(0.1)
+
+        assert result is expected
+
     async def test_wait_for_tx_complete_via_irq_poll(self, radio, mock_lora):
         radio._tx_done_event.clear()
         mock_lora.getIrqStatus.return_value = IRQ_TX_DONE
