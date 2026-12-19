@@ -43,6 +43,18 @@ def coding_rate_denominator(cr: Union[int, float]) -> int:
     return max(5, min(8, cr_val))
 
 
+def lora_ldro_enabled(sf: int, bw_hz: Union[int, float]) -> bool:
+    """Select LDRO from symbol duration, matching RadioLib's 16 ms gate.
+
+    Semtech SX1261/2 datasheet section 6.1.1.4 recommends LDRO at symbol
+    times >= 16.38 ms. Supported LoRa presets cross both thresholds at
+    16.384 ms (e.g. SF10/62.5 kHz or SF12/250 kHz).
+    """
+    sf = max(5, min(12, int(sf)))
+    bw_hz = float(bw_hz) or 250000.0
+    return (1 << sf) / bw_hz >= 0.016
+
+
 def calculate_lora_airtime_ms(
     payload_len: int,
     sf: int,
@@ -74,7 +86,7 @@ def calculate_lora_airtime_ms(
 
     symbol_time_s = (1 << sf) / bw_hz
     if low_dr_opt is None:
-        low_dr_opt = symbol_time_s * 1000.0 >= 16.0
+        low_dr_opt = lora_ldro_enabled(sf, bw_hz)
 
     sync_symbols = 6.25 if sf <= 6 else 4.25
     sf_coeff2 = 0 if sf <= 6 else 8

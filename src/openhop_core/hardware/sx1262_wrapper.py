@@ -12,7 +12,11 @@ import time
 import weakref
 from typing import Optional, Union
 
-from ..protocol.packet_utils import calculate_lora_airtime_ms, coding_rate_denominator
+from ..protocol.packet_utils import (
+    calculate_lora_airtime_ms,
+    coding_rate_denominator,
+    lora_ldro_enabled,
+)
 from .base import LoRaRadio
 from .gpio_manager import GPIOPinManager
 from .lora.LoRaRF.SX126x import SX126x, set_gpio_manager
@@ -1075,9 +1079,9 @@ class SX1262Radio(LoRaRadio):
             self.lora.setTxPower(self.tx_power, self.lora.TX_POWER_SX1262)
 
             # Configure modulation parameters
-            # Enable LDRO if symbol duration > 16ms (SF11/62.5kHz = 32.768ms)
+            # Use the same symbol-time LDRO rule as airtime, CAD and retuning.
             symbol_duration_ms = (2**self.spreading_factor) / (self.bandwidth / 1000)
-            ldro = symbol_duration_ms > 16.0
+            ldro = lora_ldro_enabled(self.spreading_factor, self.bandwidth)
             logger.info(
                 f"LDRO {'enabled' if ldro else 'disabled'} "
                 f"(symbol duration: {symbol_duration_ms:.3f}ms)"
@@ -1804,7 +1808,9 @@ class SX1262Radio(LoRaRadio):
 
         def set_sf():
             self.spreading_factor = sf
-            self.lora.setLoRaModulation(sf, self.bandwidth, self.coding_rate)
+            self.lora.setLoRaModulation(
+                sf, self.bandwidth, self.coding_rate, lora_ldro_enabled(sf, self.bandwidth)
+            )
 
         return self._safe_radio_operation(
             "set spreading factor", set_sf, f"Spreading factor set to {sf}"
@@ -1815,7 +1821,12 @@ class SX1262Radio(LoRaRadio):
 
         def set_bw():
             self.bandwidth = bw
-            self.lora.setLoRaModulation(self.spreading_factor, bw, self.coding_rate)
+            self.lora.setLoRaModulation(
+                self.spreading_factor,
+                bw,
+                self.coding_rate,
+                lora_ldro_enabled(self.spreading_factor, bw),
+            )
 
         return self._safe_radio_operation(
             "set bandwidth", set_bw, f"Bandwidth set to {bw / 1000:.0f} kHz"
@@ -1836,7 +1847,7 @@ class SX1262Radio(LoRaRadio):
         """Retune the chip and restore RX_CONTINUOUS. The caller guarantees no
         TX is in progress (it holds ``_tx_lock``, or runs on the loop thread
         while the lock is free)."""
-        ldro = sf >= 11 and bw <= 125000
+        ldro = lora_ldro_enabled(sf, bw)
         try:
             self.lora.clearIrqStatus(0xFFFF)
             self.lora.setStandby(self.lora.STANDBY_RC)
@@ -2254,7 +2265,7 @@ class SX1262Radio(LoRaRadio):
             await asyncio.sleep(0.001)  # Let interrupt config settle
 
             # Step 5: Configure CAD parameters
-            ldro = self.spreading_factor >= 11 and self.bandwidth <= 125000
+            ldro = lora_ldro_enabled(self.spreading_factor, self.bandwidth)
             self.lora.setLoRaModulation(
                 self.spreading_factor, self.bandwidth, self.coding_rate, ldro
             )

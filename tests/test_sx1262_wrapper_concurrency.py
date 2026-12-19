@@ -29,6 +29,7 @@ Covers every category of weakness in the driver:
 
 import asyncio
 import contextlib
+import math
 import random
 import threading
 import time
@@ -1641,10 +1642,10 @@ class TestTxAirtimeCalculation:
         assert (timeout_ms - 1000) > 0
 
     def test_sf12_narrow_bw_enables_ldro(self, radio):
-        """SF12 + 62.5 kHz BW → low_dr_opt=1 (both conditions must hold: SF>=11 and BW<=125kHz)."""
+        """SF12 + 62.5 kHz BW has 65.536 ms symbols, so LDRO is enabled."""
         radio.spreading_factor = 12
         radio.bandwidth = 62500  # 62.5 kHz
-        # _calculate_tx_timeout uses low_dr_opt=1 for SF>=11 and BW<=125000.
+        # _calculate_tx_timeout enables LDRO for these long symbols.
         # Verify indirectly: the airtime with LDRO enabled differs from without.
         timeout_with_ldro, _ = radio._calculate_tx_timeout(20)
         radio.spreading_factor = 9  # LDRO disabled for SF9
@@ -2169,6 +2170,62 @@ class TestTxRxPinControl:
 # ===========================================================================
 # 16. begin() initialisation sequence
 # ===========================================================================
+
+
+class TestLdroConsistency:
+    """All modulation paths must agree with the airtime LDRO setting."""
+
+    @pytest.mark.parametrize("operation", ["begin", "cad", "retune", "sf", "bw"])
+    @pytest.mark.parametrize(
+        "sf,bw,cr,preamble,payload,ldro,airtime_ms",
+        [
+            (8, 62500, 8, 32, 32, False, 476.160),
+            (10, 62500, 6, 8, 32, True, 1216.512),
+            (12, 250000, 5, 8, 50, True, 1150.976),
+            (11, 125000, 7, 8, 64, True, 2052.096),
+            (7, 125000, 5, 8, 16, False, 51.456),
+            (9, 31250, 8, 32, 24, True, 1773.568),
+        ],
+    )
+    async def test_modulation_and_tx_timeout_agree(
+        self, radio, operation, sf, bw, cr, preamble, payload, ldro, airtime_ms
+    ):
+        # Literal time-on-air vectors keep the hardware decision independent
+        # of the calculation under test, including the 16.384 ms presets.
+        radio.spreading_factor = sf
+        radio.bandwidth = bw
+        radio.coding_rate = cr
+        radio.preamble_length = preamble
+        radio._gpio_manager._backend = "periphery"
+        if operation == "begin":
+            radio._initialized = False
+            with (
+                patch("openhop_core.hardware.sx1262_wrapper.SX126x", return_value=radio.lora),
+                patch.object(radio, "_bind_instance_spi_transport"),
+                patch.object(radio, "_rx_irq_background_task", new_callable=AsyncMock),
+            ):
+                assert radio.begin() is True
+                await radio._rx_irq_task
+        elif operation == "cad":
+            arm_cad_completion(radio, detected=False)
+            assert await radio.perform_cad(timeout=1.0) is False
+        elif operation == "retune":
+            assert radio._apply_radio_params(869618000, bw, sf, cr) is True
+        elif operation == "sf":
+            radio.spreading_factor = 7 if sf != 7 else 8
+            assert radio.set_spreading_factor(sf) is True
+        else:
+            radio.bandwidth = 125000 if bw != 125000 else 250000
+            assert radio.set_bandwidth(bw) is True
+
+        radio.lora.setLoRaModulation.assert_called_once()
+        args = radio.lora.setLoRaModulation.call_args.args
+        assert args[:3] == (sf, bw, cr)
+        # The chip driver's omitted fourth argument defaults to LDRO off.
+        effective_ldro = args[3] if len(args) > 3 else False
+        assert effective_ldro is ldro
+        timeout_ms = math.ceil(airtime_ms) + 1000
+        assert radio._calculate_tx_timeout(payload) == (timeout_ms, timeout_ms * 64)
 
 
 class TestBeginInitSequence:
