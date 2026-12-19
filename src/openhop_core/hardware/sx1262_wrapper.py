@@ -1035,29 +1035,8 @@ class SX1262Radio(LoRaRadio):
             self.lora.setRegulatorMode(self.lora.REGULATOR_DC_DC)
             self.lora.calibrate(0x7F)
 
-            # Image calibration based on frequency band
-            if self.frequency < 446000000:
-                calFreqMin = self.lora.CAL_IMG_430
-                calFreqMax = self.lora.CAL_IMG_440
-                logger.debug("Image calibration for 430-440MHz band")
-            elif self.frequency < 734000000:
-                calFreqMin = self.lora.CAL_IMG_470
-                calFreqMax = self.lora.CAL_IMG_510
-                logger.debug("Image calibration for 470-510MHz band")
-            elif self.frequency < 828000000:
-                calFreqMin = self.lora.CAL_IMG_779
-                calFreqMax = self.lora.CAL_IMG_787
-                logger.debug("Image calibration for 779-787MHz band")
-            elif self.frequency < 877000000:
-                calFreqMin = self.lora.CAL_IMG_863
-                calFreqMax = self.lora.CAL_IMG_870
-                logger.debug("Image calibration for 863-870MHz band")
-            else:
-                calFreqMin = self.lora.CAL_IMG_902
-                calFreqMax = self.lora.CAL_IMG_928
-                logger.debug("Image calibration for 902-928MHz band")
-
-            self.lora.calibrateImage(calFreqMin, calFreqMax)
+            # Calibrate here to preserve ordering before RF switch/clamp setup.
+            self.lora.calibrateImageForFrequency(self.frequency)
 
             self.lora.setDio2RfSwitch(self.use_dio2_rf)
             time.sleep(self._RADIO_TIMING_DELAY)
@@ -1067,9 +1046,8 @@ class SX1262Radio(LoRaRadio):
             # Common configuration for all board types
             self.lora._fixResistanceAntenna()
 
-            # Set frequency
-            rfFreq = int(self.frequency * 33554432 / 32000000)
-            self.lora.setRfFrequency(rfFreq)
+            # The startup band was calibrated above; do not calibrate twice.
+            self.lora.setFrequency(self.frequency, calibrate_image=False)
 
             # Set buffer base addresses
             self.lora.setBufferBaseAddress(0x00, 0x80)  # TX=0x00, RX=0x80

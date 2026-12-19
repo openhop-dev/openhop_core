@@ -709,8 +709,8 @@ class SX126x(BaseLoRa):
         self.setStandby(self.STANDBY_RC)
         self.setPacketType(modem)
 
-    def setFrequency(self, frequency: int):
-        # perform image calibration before set frequency
+    def calibrateImageForFrequency(self, frequency: int):
+        """Calibrate the image-rejection band for a frequency in Hz."""
         if frequency < 446000000:
             calFreqMin = self.CAL_IMG_430
             calFreqMax = self.CAL_IMG_440
@@ -727,6 +727,11 @@ class SX126x(BaseLoRa):
             calFreqMin = self.CAL_IMG_902
             calFreqMax = self.CAL_IMG_928
         self.calibrateImage(calFreqMin, calFreqMax)
+
+    def setFrequency(self, frequency: int, *, calibrate_image: bool = True):
+        """Tune in Hz; skip image calibration only when the band is already calibrated."""
+        if calibrate_image:
+            self.calibrateImageForFrequency(frequency)
 
         # calculate frequency and set frequency setting
         rfFreq = int(frequency * 33554432 / 32000000)

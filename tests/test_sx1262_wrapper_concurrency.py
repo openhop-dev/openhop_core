@@ -102,7 +102,12 @@ def arm_cad_completion(radio, detected: bool, irq_status=None):
 
 def _make_mock_lora() -> MagicMock:
     """Return a fully configured MagicMock for the SX126x low-level driver."""
+    from openhop_core.hardware.lora.LoRaRF.SX126x import SX126x
+
     lora = MagicMock(name="SX126x")
+    lora.calibrateImageForFrequency.side_effect = (
+        lambda frequency: SX126x.calibrateImageForFrequency(lora, frequency)
+    )
 
     # IRQ masks
     lora.IRQ_NONE = IRQ_NONE
@@ -2346,6 +2351,77 @@ class TestLdroConsistency:
 
 class TestBeginInitSequence:
     """begin() must initialise correctly and handle failure modes."""
+
+    @pytest.mark.parametrize(
+        "frequency,calibration",
+        [
+            (433000000, (0x6B, 0x6F)),
+            (445999999, (0x6B, 0x6F)),
+            (446000000, (0x75, 0x81)),
+            (470000000, (0x75, 0x81)),
+            (733999999, (0x75, 0x81)),
+            (734000000, (0xC1, 0xC5)),
+            (779000000, (0xC1, 0xC5)),
+            (827999999, (0xC1, 0xC5)),
+            (828000000, (0xD7, 0xDB)),
+            (869618000, (0xD7, 0xDB)),
+            (876999999, (0xD7, 0xDB)),
+            (877000000, (0xE1, 0xE9)),
+            (915000000, (0xE1, 0xE9)),
+        ],
+    )
+    async def test_startup_frequency_preserves_command_order(
+        self, radio, mock_lora, frequency, calibration
+    ):
+        from openhop_core.hardware.lora.LoRaRF.SX126x import SX126x
+
+        chip = SX126x()
+        events = []
+        chip._writeBytes = lambda opcode, data, length: events.append(
+            (opcode, tuple(data[:length]))
+        )
+        rf_value = int(frequency * 33554432 / 32000000)
+        rf_command = (0x86, tuple(rf_value.to_bytes(4, "big")))
+        # Existing callers must still get calibration followed by tuning.
+        chip.setFrequency(frequency)
+        assert events == [(0x98, calibration), rf_command]
+        events.clear()
+
+        mock_lora.calibrateImage.side_effect = chip.calibrateImage
+        mock_lora.calibrateImageForFrequency.side_effect = (
+            lambda freq: chip.calibrateImageForFrequency(freq)
+        )
+        mock_lora.setFrequency.side_effect = chip.setFrequency
+        mock_lora.setRfFrequency.side_effect = chip.setRfFrequency
+        mock_lora.calibrate.side_effect = lambda mask: events.append(("calibrate", mask))
+        mock_lora.setDio2RfSwitch.side_effect = lambda enabled: events.append(
+            ("rf_switch", enabled)
+        )
+        mock_lora._fixResistanceAntenna.side_effect = lambda: events.append(("antenna_clamp",))
+        mock_lora.setBufferBaseAddress.side_effect = lambda tx, rx: events.append(
+            ("buffers", tx, rx)
+        )
+        radio.frequency = frequency
+        radio.use_dio2_rf = True
+        radio._initialized = False
+        with (
+            patch("openhop_core.hardware.sx1262_wrapper.SX126x", return_value=mock_lora),
+            patch.object(radio, "_bind_instance_spi_transport"),
+            patch.object(radio, "_rx_irq_background_task", new_callable=AsyncMock),
+        ):
+            assert radio.begin() is True
+            await radio._rx_irq_task
+
+        mock_lora.calibrateImageForFrequency.assert_called_once_with(frequency)
+        mock_lora.setFrequency.assert_called_once_with(frequency, calibrate_image=False)
+        assert events == [
+            ("calibrate", 0x7F),
+            (0x98, calibration),
+            ("rf_switch", True),
+            ("antenna_clamp",),
+            rf_command,
+            ("buffers", 0, 0x80),
+        ]
 
     async def test_begin_succeeds_with_mocked_hardware(self, mock_lora, mock_gpio):
         from openhop_core.hardware.sx1262_wrapper import SX1262Radio
