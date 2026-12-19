@@ -1660,8 +1660,9 @@ class SX126x(BaseLoRa):
         self._writeBytes(0x00, buf, 6)
 
     def getDeviceErrors(self) -> int:
-        buf = self._readBytes(0x17, 2)
-        return buf[1]
+        # The status byte precedes the big-endian 16-bit error mask.
+        buf = self._readBytes(0x17, 3)
+        return (buf[1] << 8) | buf[2]
 
     def clearDeviceErrors(self):
         buf = (0, 0)

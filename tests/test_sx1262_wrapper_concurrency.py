@@ -2295,6 +2295,30 @@ class TestTxRxPinControl:
 
 
 class TestTraceDiagnostics:
+    @pytest.mark.parametrize(
+        "response,expected",
+        [
+            ([0, 0x24, 0x00, 0x00], 0x0000),
+            ([0, 0x64, 0x00, 0x00], 0x0000),
+            ([0, 0x24, 0x00, 0x01], 0x0001),
+            ([0, 0x24, 0x00, 0x40], 0x0040),
+            ([0, 0x24, 0x01, 0x00], 0x0100),
+            ([0, 0x24, 0x01, 0x21], 0x0121),
+        ],
+    )
+    def test_device_errors_read_both_bytes_without_status(self, response, expected):
+        from openhop_core.hardware.lora.LoRaRF.SX126x import SX126x
+
+        chip = SX126x()
+        chip.busyCheck = Mock(return_value=False)
+        spi = Mock()
+        spi.xfer2.side_effect = lambda transmitted: response[: len(transmitted)]
+        chip.set_spi_transport(spi)
+
+        assert chip.getDeviceErrors() == expected
+        chip.busyCheck.assert_called_once_with()
+        spi.xfer2.assert_called_once_with([0x17, 0, 0, 0])
+
     @pytest.mark.parametrize("level", [logging.DEBUG, 5])
     @pytest.mark.parametrize("opcode", [0x80, 0x82, 0x83, 0xC5])
     def test_command_trace_preserves_spi_and_busy_checks(self, caplog, level, opcode):
