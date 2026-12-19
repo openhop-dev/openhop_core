@@ -872,6 +872,80 @@ class TestTransmissionLifecycle:
         mock_lora.clearIrqStatus.side_effect = RuntimeError("SPI failure")
         await radio._restore_rx_mode()  # must not propagate
 
+    @pytest.mark.parametrize("phase", ["rx_restore", "cad_cleanup", "tx_prepare"])
+    @pytest.mark.parametrize("backend", ["periphery", "gpiod", None])
+    async def test_standby_transition_uses_busy_without_fixed_pause(
+        self, radio, phase, backend
+    ):
+        """Use real SPI readiness checks, preserving RX startup and command order."""
+        from openhop_core.hardware.lora.LoRaRF.SX126x import SX126x
+
+        trace = []
+
+        class BusyPin:
+            remaining = 0
+
+            def read(self):
+                high = self.remaining > 0
+                self.remaining = max(0, self.remaining - 1)
+                trace.append(("busy", high))
+                return high
+
+        busy = BusyPin()
+
+        class SPI:
+            def xfer2(self, data):
+                assert busy.remaining == 0, "SPI command issued while chip BUSY"
+                trace.append(("spi", data[0]))
+                busy.remaining = 2  # Two BUSY reads before each transition settles.
+                if data[0] == 0xC5:
+                    radio._last_cad_irq_status = IRQ_CAD_DONE
+                    radio._last_cad_detected = False
+                    radio._cad_event.set()
+                return [0] * len(data)
+
+        chip = SX126x()
+        chip._busy = 20
+        chip._cs_define = chip._txen = -1
+        chip.set_gpio_manager(SimpleNamespace(_pins={20: busy}))
+        chip.set_spi_transport(SPI())
+        radio.lora = chip
+        radio._gpio_manager._backend = backend
+        radio._control_tx_rx_pins = lambda *, tx_mode: trace.append(("rf", tx_mode))
+        real_sleep = asyncio.sleep
+
+        async def record_sleep(delay):
+            trace.append(("sleep", delay))
+            await real_sleep(0)
+
+        with patch(
+            "openhop_core.hardware.sx1262_wrapper.asyncio.sleep", record_sleep
+        ):
+            if phase == "rx_restore":
+                await radio._restore_rx_mode()
+            elif phase == "cad_cleanup":
+                assert await radio.perform_cad(timeout=0.1) is False
+            else:
+                radio.perform_cad = AsyncMock(return_value=False)
+                success, _ = await radio._prepare_radio_for_tx()
+                assert success
+
+        standby = max(i for i, event in enumerate(trace) if event == ("spi", 0x80))
+        if phase == "tx_prepare":
+            following = trace.index(("rf", True), standby)
+        else:
+            following = next(
+                i for i in range(standby + 1, len(trace)) if trace[i][0] == "spi"
+            )
+            set_rx = trace.index(("spi", 0x82))
+            assert standby < set_rx
+            assert ("sleep", radio.RADIO_TIMING_DELAY) in trace[set_rx + 1 :]
+        transition = trace[standby + 1 : following]
+        assert ("busy", True) in transition
+        assert ("busy", False) in transition
+        pauses = [event for event in transition if event[0] == "sleep"]
+        assert pauses == ([] if backend == "periphery" else [("sleep", 0.01)])
+
 
 # ===========================================================================
 # 6. CAD / LBT behaviour

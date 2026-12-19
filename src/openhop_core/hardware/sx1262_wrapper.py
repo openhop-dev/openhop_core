@@ -1347,7 +1347,9 @@ class SX1262Radio(LoRaRadio):
         # Stage the TX only now: dropping to standby before the LBT loop would
         # abort any reception in progress before even checking for one.
         self.lora.setStandby(self.lora.STANDBY_RC)
-        await asyncio.sleep(self.RADIO_TIMING_DELAY)  # Give hardware time to enter standby
+        # Native GPIO reads live BUSY below; retain the margin for other backends.
+        if getattr(self._gpio_manager, "_backend", None) != "periphery":
+            await asyncio.sleep(self.RADIO_TIMING_DELAY)
         if self.lora.busyCheck():
             busy_wait = 0
             while self.lora.busyCheck() and busy_wait < 20:
@@ -1573,7 +1575,10 @@ class SX1262Radio(LoRaRadio):
             self._control_tx_rx_pins(tx_mode=False)
 
             self.lora.setStandby(self.lora.STANDBY_RC)
-            await asyncio.sleep(self.RADIO_TIMING_DELAY)
+            # SPI commands wait for live BUSY on native periphery (datasheet 8.3.1).
+            # Other backends may cache BUSY, so keep their existing settling margin.
+            if getattr(self._gpio_manager, "_backend", None) != "periphery":
+                await asyncio.sleep(self.RADIO_TIMING_DELAY)
 
             self.lora.clearIrqStatus(0xFFFF)
             rx_mask = self._get_rx_irq_mask()
@@ -2368,7 +2373,9 @@ class SX1262Radio(LoRaRadio):
                 self.lora.clearIrqStatus(0xFFFF)
 
                 self.lora.setStandby(self.lora.STANDBY_RC)
-                await asyncio.sleep(self.RADIO_TIMING_DELAY)  # Give hardware time to enter standby
+                # Subsequent SPI commands already gate on live BUSY for periphery.
+                if getattr(self._gpio_manager, "_backend", None) != "periphery":
+                    await asyncio.sleep(self.RADIO_TIMING_DELAY)
 
                 self.lora.setDioIrqParams(
                     self.lora.IRQ_NONE,
