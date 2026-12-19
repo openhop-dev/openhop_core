@@ -18,6 +18,7 @@ from .base import BaseLoRa
 # so multiple SX1262Radio instances do not silently overwrite each other.
 _gpio_manager = None
 logger = logging.getLogger("SX126x")
+TRACE_LEVEL = 5
 
 
 def set_gpio_manager(gpio_manager):
@@ -1470,8 +1471,18 @@ class SX126x(BaseLoRa):
         self._writeBytes(0x0E, buf, nData + 1)
 
     def readBuffer(self, offset: int, nData: int) -> tuple:
+        trace_read = logger.isEnabledFor(TRACE_LEVEL)
+        started = time.monotonic() if trace_read else 0.0
         buf = self._readBytes(0x1E, nData + 1, (offset,), 1)
-        return buf[1:]
+        data = buf[1:]
+        if trace_read:
+            finished = time.monotonic()
+            logger.log(
+                TRACE_LEVEL,
+                "[RADIO] buffer read offset=%d requested=%d returned=%d mono=%.6f duration_ms=%.3f",
+                offset, nData, len(data), finished, (finished - started) * 1000,
+            )
+        return data
 
     ### SX126X API: DIO AND IRQ CONTROL ###
 
@@ -1688,7 +1699,17 @@ class SX126x(BaseLoRa):
     ### SX126X API: UTILITIES ###
 
     def _writeBytes(self, opCode: int, data: tuple, nBytes: int):
+        # Only trace state transitions, outside the manual-CS asserted window.
+        trace_command = opCode in (0x80, 0x82, 0x83, 0xC5) and logger.isEnabledFor(TRACE_LEVEL)
+        started = time.monotonic() if trace_command else 0.0
+        if trace_command:
+            logger.log(TRACE_LEVEL, "[RADIO] command begin op=0x%02X mono=%.6f", opCode, started)
         if self.busyCheck():
+            if trace_command:
+                logger.log(
+                    TRACE_LEVEL, "[RADIO] command skipped op=0x%02X reason=busy mono=%.6f",
+                    opCode, time.monotonic(),
+                )
             return
 
         buf = [opCode]
@@ -1715,6 +1736,13 @@ class SX126x(BaseLoRa):
         else:
             # Let SPI driver handle CS automatically
             _xfer(buf)
+
+        if trace_command:
+            finished = time.monotonic()
+            logger.log(
+                TRACE_LEVEL, "[RADIO] command end op=0x%02X mono=%.6f duration_ms=%.3f",
+                opCode, finished, (finished - started) * 1000,
+            )
 
     def _readBytes(
         self, opCode: int, nBytes: int, address: tuple = (), nAddress: int = 0

@@ -29,6 +29,7 @@ Covers every category of weakness in the driver:
 
 import asyncio
 import contextlib
+import logging
 import math
 import random
 import threading
@@ -2291,6 +2292,116 @@ class TestTxRxPinControl:
 # ===========================================================================
 # 16. begin() initialisation sequence
 # ===========================================================================
+
+
+class TestTraceDiagnostics:
+    @pytest.mark.parametrize("level", [logging.DEBUG, 5])
+    @pytest.mark.parametrize("opcode", [0x80, 0x82, 0x83, 0xC5])
+    def test_command_trace_preserves_spi_and_busy_checks(self, caplog, level, opcode):
+        from openhop_core.hardware.lora.LoRaRF.SX126x import SX126x
+
+        chip = SX126x()
+        chip.busyCheck = Mock(return_value=False)
+        spi = Mock()
+        chip.set_spi_transport(spi)
+        clock = SimpleNamespace(monotonic=Mock(side_effect=[10.0, 10.002]))
+        with (
+            patch("openhop_core.hardware.lora.LoRaRF.SX126x.time", clock),
+            caplog.at_level(level, logger="SX126x"),
+        ):
+            assert chip._writeBytes(opcode, (1, 2, 3), 3) is None
+        chip.busyCheck.assert_called_once_with()
+        spi.xfer2.assert_called_once_with([opcode, 1, 2, 3])
+        logs = [r.getMessage() for r in caplog.records if r.name == "SX126x"]
+        assert len(logs) == (2 if level == 5 else 0)
+        assert clock.monotonic.call_count == (2 if level == 5 else 0)
+        if level == 5:
+            assert "command begin" in logs[0]
+            assert f"op=0x{opcode:02X}" in logs[0]
+            assert "command end" in logs[1] and "duration_ms=2.000" in logs[1]
+
+    def test_command_trace_distinguishes_busy_skip(self, caplog):
+        from openhop_core.hardware.lora.LoRaRF.SX126x import SX126x
+
+        chip = SX126x()
+        chip.busyCheck = Mock(return_value=True)
+        spi = Mock()
+        chip.set_spi_transport(spi)
+        with caplog.at_level(5, logger="SX126x"):
+            assert chip._writeBytes(0x82, (0xFF,) * 3, 3) is None
+        chip.busyCheck.assert_called_once_with()
+        spi.xfer2.assert_not_called()
+        assert any("command skipped" in r.getMessage() for r in caplog.records)
+        assert not any("command end" in r.getMessage() for r in caplog.records)
+
+    def test_command_trace_runs_outside_manual_chip_select(self, caplog):
+        from openhop_core.hardware.lora.LoRaRF.SX126x import SX126x
+
+        chip = SX126x()
+        chip.busyCheck = Mock(return_value=False)
+        state = {"cs_high": True}
+        pin = SimpleNamespace(write=Mock(side_effect=lambda value: state.update(cs_high=value)))
+        chip._cs_define = 8
+        chip.set_gpio_manager(SimpleNamespace(_pins={8: pin}))
+        spi = Mock()
+        spi.xfer2.side_effect = lambda data: [0] * len(data) if not state["cs_high"] else None
+        chip.set_spi_transport(spi)
+
+        def check_log(*args):
+            assert state["cs_high"], "TRACE must not hold chip select low during logging"
+
+        with caplog.at_level(5, logger="SX126x"), patch(
+            "openhop_core.hardware.lora.LoRaRF.SX126x.logger.log", side_effect=check_log
+        ) as log:
+            chip._writeBytes(0x82, (0xFF,) * 3, 3)
+        assert log.call_count == 2
+        assert pin.write.call_args_list == [call(False), call(True)]
+        spi.xfer2.assert_called_once_with([0x82, 0xFF, 0xFF, 0xFF])
+
+    @pytest.mark.parametrize("level", [logging.DEBUG, 5])
+    def test_buffer_trace_preserves_data_without_logging_payload(self, caplog, level):
+        from openhop_core.hardware.lora.LoRaRF.SX126x import SX126x
+
+        chip = SX126x()
+        chip.busyCheck = Mock(return_value=False)
+        spi = Mock()
+        spi.xfer2.return_value = [0, 0, 0, 0x11, 0x22]
+        chip.set_spi_transport(spi)
+        clock = SimpleNamespace(monotonic=Mock(side_effect=[10.0, 10.002]))
+        with (
+            patch("openhop_core.hardware.lora.LoRaRF.SX126x.time", clock),
+            caplog.at_level(level, logger="SX126x"),
+        ):
+            assert chip.readBuffer(0x80, 2) == (0x11, 0x22)
+        chip.busyCheck.assert_called_once_with()
+        spi.xfer2.assert_called_once_with([0x1E, 0x80, 0, 0, 0])
+        logs = [r.getMessage() for r in caplog.records if r.name == "SX126x"]
+        assert len(logs) == (1 if level == 5 else 0)
+        assert clock.monotonic.call_count == (2 if level == 5 else 0)
+        if level == 5:
+            assert "requested=2 returned=2" in logs[0]
+            assert "duration_ms=2.000" in logs[0]
+
+    @pytest.mark.parametrize("level", [logging.DEBUG, 5])
+    def test_irq_trace_uses_full_existing_snapshot(self, radio, mock_lora, caplog, level):
+        mock_lora.getIrqStatus.return_value = IRQ_CAD_DONE | IRQ_HEADER_ERR
+        clock = SimpleNamespace(monotonic=Mock(side_effect=[10.0, 10.002]))
+        with (
+            patch("openhop_core.hardware.sx1262_wrapper.time", clock),
+            caplog.at_level(level, logger="SX1262_wrapper"),
+        ):
+            radio._handle_interrupt()
+        mock_lora.getIrqStatus.assert_called_once_with()
+        mock_lora.clearIrqStatus.assert_called_once_with(0xFFFF)
+        assert radio._cad_event.is_set() and radio._rx_done_event.is_set()
+        assert radio._pending_rx_irq_status == IRQ_HEADER_ERR
+        snapshots = [r.getMessage() for r in caplog.records if "[IRQ] snapshot" in r.getMessage()]
+        assert len(snapshots) == (1 if level == 5 else 0)
+        assert clock.monotonic.call_count == (2 if level == 5 else 0)
+        if level == 5:
+            assert "raw=0x00A0" in snapshots[0]
+            assert "read_ms=2.000" in snapshots[0]
+            assert "tx_lock=False tx_buffer_busy=False" in snapshots[0]
 
 
 class TestLdroConsistency:

@@ -423,7 +423,10 @@ class SX1262Radio(LoRaRadio):
                 logger.warning("Interrupt called but radio not initialized")
                 return
 
+            trace_irq = logger.isEnabledFor(TRACE_LEVEL)
+            irq_read_started = time.monotonic() if trace_irq else 0.0
             irqStat = self.lora.getIrqStatus()
+            irq_read_finished = time.monotonic() if trace_irq else 0.0
             # Snapshot before this IRQ's own bits are latched below, or a single
             # read carrying both a terminal and a marker flags itself.
             unread = self._pending_rx_irq_status & self.lora.IRQ_RX_DONE
@@ -537,6 +540,22 @@ class SX1262Radio(LoRaRadio):
                 else:
                     # Non-terminal interrupt - just log it, don't wake background task
                     logger.debug(f"[RX] Progress interrupt 0x{irqStat:04X} - packet still incoming")
+
+            if trace_irq:
+                logger.log(
+                    TRACE_LEVEL,
+                    "[IRQ] snapshot raw=0x%04X mono=%.6f read_ms=%.3f "
+                    "tx_lock=%s tx_buffer_busy=%s pending_rx=0x%04X "
+                    "rx_at=%.6f header_at=%.6f",
+                    irqStat,
+                    irq_read_finished,
+                    (irq_read_finished - irq_read_started) * 1000,
+                    self._tx_lock.locked(),
+                    self._tx_buffer_busy,
+                    self._pending_rx_irq_status,
+                    self._rx_activity_at,
+                    self._rx_header_at,
+                )
 
         except Exception as e:
             logger.error(f"IRQ handler error: {e}")
