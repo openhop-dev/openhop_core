@@ -1262,6 +1262,22 @@ class SX1262Radio(LoRaRadio):
     # "[LBT] Summary" and "[TX] Done" — contention adds bounded DEBUG
     # retries, anomalies log at WARNING, and a send that did not happen at
     # ERROR. TRACE carries the chip-level minutiae.
+    async def _wait_for_radio_ready(self, timeout_seconds: float) -> bool:
+        """Poll BUSY cooperatively without nesting the SDK's five-second wait."""
+        # This bounds readiness polling, not the surrounding SPI commands.
+        deadline = time.monotonic() + timeout_seconds
+        interval = (
+            0.001
+            if getattr(self._gpio_manager, "_backend", None) == "periphery"
+            else self.RADIO_TIMING_DELAY
+        )
+        while self.lora.busyCheck(timeout=0):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            await asyncio.sleep(min(interval, remaining))
+        return True
+
     async def _prepare_radio_for_tx(self) -> tuple[bool, list[int]]:
         """Prepare radio hardware for transmission. Returns (success, lbt_backoff_delays_ms)."""
         # Listen Before Talk, bounded in TIME rather than attempts: short
@@ -1366,22 +1382,13 @@ class SX1262Radio(LoRaRadio):
         # Native GPIO reads live BUSY below; retain the margin for other backends.
         if getattr(self._gpio_manager, "_backend", None) != "periphery":
             await asyncio.sleep(self.RADIO_TIMING_DELAY)
-        if self.lora.busyCheck():
-            busy_wait = 0
-            while self.lora.busyCheck() and busy_wait < 20:
-                await asyncio.sleep(self.RADIO_TIMING_DELAY)
-                busy_wait += 1
+        await self._wait_for_radio_ready(0.2)
 
         self._control_tx_rx_pins(tx_mode=True)
 
-        if self.lora.busyCheck():
+        if self.lora.busyCheck(timeout=0):
             logger.warning("[TX] Radio busy before start")
-            # Wait for radio to become ready
-            busy_timeout = 0
-            while self.lora.busyCheck() and busy_timeout < 100:
-                await asyncio.sleep(self.RADIO_TIMING_DELAY)
-                busy_timeout += 1
-            if self.lora.busyCheck():
+            if not await self._wait_for_radio_ready(1.0):
                 logger.error("[TX] Radio stayed busy - aborting")
                 return False, lbt_backoff_delays
 
@@ -1417,12 +1424,7 @@ class SX1262Radio(LoRaRadio):
         self.lora.setTx(driver_timeout)
 
         # Check if radio accepted the TX command (wait for busy to clear)
-        busy_timeout = 0
-        while self.lora.busyCheck() and busy_timeout < 50:  # 500ms max wait
-            await asyncio.sleep(self.RADIO_TIMING_DELAY)
-            busy_timeout += 1
-
-        if self.lora.busyCheck():
+        if not await self._wait_for_radio_ready(0.5):
             logger.error(
                 "[TX] Radio stayed busy after TX command - transmission may not have started"
             )

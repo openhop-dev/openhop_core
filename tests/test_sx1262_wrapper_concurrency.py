@@ -962,8 +962,9 @@ class TestTransmissionLifecycle:
 
     @pytest.mark.parametrize("phase", ["rx_restore", "cad_cleanup", "tx_prepare"])
     @pytest.mark.parametrize("backend", ["periphery", "gpiod", None])
+    @pytest.mark.parametrize("busy_reads", [0, 2])
     async def test_standby_transition_uses_busy_without_fixed_pause(
-        self, radio, phase, backend
+        self, radio, phase, backend, busy_reads
     ):
         """Use real SPI readiness checks, preserving RX startup and command order."""
         from openhop_core.hardware.lora.LoRaRF.SX126x import SX126x
@@ -985,7 +986,7 @@ class TestTransmissionLifecycle:
             def xfer2(self, data):
                 assert busy.remaining == 0, "SPI command issued while chip BUSY"
                 trace.append(("spi", data[0]))
-                busy.remaining = 2  # Two BUSY reads before each transition settles.
+                busy.remaining = busy_reads
                 if data[0] == 0xC5:
                     radio._last_cad_irq_status = IRQ_CAD_DONE
                     radio._last_cad_detected = False
@@ -1029,10 +1030,14 @@ class TestTransmissionLifecycle:
             assert standby < set_rx
             assert ("sleep", radio.RADIO_TIMING_DELAY) in trace[set_rx + 1 :]
         transition = trace[standby + 1 : following]
-        assert ("busy", True) in transition
+        assert (("busy", True) in transition) is bool(busy_reads)
         assert ("busy", False) in transition
         pauses = [event for event in transition if event[0] == "sleep"]
-        assert pauses == ([] if backend == "periphery" else [("sleep", 0.01)])
+        expected = [] if backend == "periphery" else [("sleep", 0.01)]
+        if phase == "tx_prepare":
+            interval = 0.001 if backend == "periphery" else 0.01
+            expected += [("sleep", interval)] * busy_reads
+        assert pauses == expected
 
 
 # ===========================================================================
@@ -2171,6 +2176,10 @@ class TestFailureInjection:
         with pytest.raises(RuntimeError, match="Radio not ready for TX"):
             await radio.send(b"data")
         assert not radio._tx_lock.locked()
+        assert not radio._tx_buffer_busy
+        mock_lora.writeBuffer.assert_not_called()
+        mock_lora.setTx.assert_not_called()
+        assert all(c == call(timeout=0) for c in mock_lora.busyCheck.call_args_list)
 
     async def test_second_send_succeeds_after_first_fails(self, radio, mock_lora):
         """State must be clean after a failed send so a retry can succeed."""
@@ -2292,6 +2301,129 @@ class TestTxRxPinControl:
 # ===========================================================================
 # 16. begin() initialisation sequence
 # ===========================================================================
+
+
+class TestBusyReadiness:
+    @pytest.mark.parametrize("high,timeout", [(False, 0), (True, 0), (False, 25)])
+    def test_sdk_busy_probe_reads_once_without_waiting(self, high, timeout):
+        from openhop_core.hardware.lora.LoRaRF.SX126x import SX126x
+
+        pin = Mock()
+        pin.read.return_value = high
+        chip = SX126x()
+        chip._busy = 20
+        chip.set_gpio_manager(SimpleNamespace(_pins={20: pin}))
+        clock = SimpleNamespace(monotonic=Mock(), sleep=Mock())
+        with patch("openhop_core.hardware.lora.LoRaRF.SX126x.time", clock):
+            assert chip.busyCheck(timeout=timeout) is high
+        pin.read.assert_called_once_with()
+        clock.monotonic.assert_not_called()
+        clock.sleep.assert_not_called()
+
+    @pytest.mark.parametrize("clears", [False, True])
+    def test_sdk_busy_wait_uses_monotonic_deadline_and_yields(self, clears):
+        from openhop_core.hardware.lora.LoRaRF.SX126x import SX126x
+
+        now = 0.0
+        sleeps = []
+
+        def sleep(delay):
+            nonlocal now
+            sleeps.append(delay)
+            now += delay
+
+        pin = Mock()
+        pin.read.side_effect = lambda: not clears or now < 0.001
+        chip = SX126x()
+        chip._busy = 20
+        chip.set_gpio_manager(SimpleNamespace(_pins={20: pin}))
+        # No wall clock: a clock correction must not affect a BUSY deadline.
+        clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+        with patch("openhop_core.hardware.lora.LoRaRF.SX126x.time", clock):
+            assert chip.busyCheck(timeout=2) is (not clears)
+        assert now == pytest.approx(0.001 if clears else 0.002)
+        assert sleeps and all(0 < delay <= 0.0005 for delay in sleeps)
+
+    def test_sdk_preserves_default_command_busy_timeout(self):
+        from openhop_core.hardware.lora.LoRaRF.SX126x import SX126x
+
+        now = 0.0
+
+        def sleep(delay):
+            nonlocal now
+            assert 0 < delay <= 0.0005
+            now += delay
+
+        pin = Mock()
+        pin.read.return_value = True
+        chip = SX126x()
+        chip._busy = 20
+        chip.set_gpio_manager(SimpleNamespace(_pins={20: pin}))
+        clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+        with patch("openhop_core.hardware.lora.LoRaRF.SX126x.time", clock):
+            assert chip.busyCheck() is True
+        assert now == pytest.approx(5.0)
+
+    @pytest.mark.parametrize("stage,budget", [("prepare", 1.2), ("execute", 0.5)])
+    @pytest.mark.parametrize("backend", ["periphery", "gpiod", None])
+    async def test_wrapper_busy_windows_use_cooperative_single_probes(
+        self, radio, mock_lora, stage, budget, backend
+    ):
+        now = 0.0
+        sleeps = []
+        real_sleep = asyncio.sleep
+
+        async def sleep(delay):
+            nonlocal now
+            sleeps.append(delay)
+            now += delay
+            await real_sleep(0)
+
+        def probe(*, timeout):
+            assert timeout == 0, "A readiness probe must not wait five seconds"
+            return True
+
+        radio._gpio_manager._backend = backend
+        radio.lbt_enabled = False
+        radio._drain_pending_rx_irq_before_buffer_reuse = AsyncMock()
+        mock_lora.busyCheck.side_effect = probe
+        clock = SimpleNamespace(monotonic=lambda: now)
+        with (
+            patch("openhop_core.hardware.sx1262_wrapper.time", clock),
+            patch("openhop_core.hardware.sx1262_wrapper.asyncio.sleep", sleep),
+        ):
+            if stage == "prepare":
+                ready, _ = await radio._prepare_radio_for_tx()
+                assert ready is False
+                mock_lora.setStandby.assert_called_once_with(mock_lora.STANDBY_RC)
+                radio._drain_pending_rx_irq_before_buffer_reuse.assert_not_awaited()
+            else:
+                assert await radio._execute_transmission(12345) is False
+                mock_lora.setTx.assert_called_once_with(12345)
+                mock_lora.getIrqStatus.assert_not_called()
+        margin = 0.01 if stage == "prepare" and backend != "periphery" else 0
+        assert now == pytest.approx(budget + margin)
+        interval = 0.001 if backend == "periphery" else 0.01
+        assert sleeps and all(0 < delay <= interval for delay in sleeps)
+
+    async def test_wrapper_stops_busy_polling_after_late_resume(self, radio, mock_lora):
+        now = 0.0
+
+        async def late_sleep(delay):
+            nonlocal now
+            assert 0 < delay <= radio.RADIO_TIMING_DELAY
+            now += 1.0  # Other work delayed this coroutine beyond its 500ms deadline.
+
+        mock_lora.busyCheck.return_value = True
+        clock = SimpleNamespace(monotonic=lambda: now)
+        with (
+            patch("openhop_core.hardware.sx1262_wrapper.time", clock),
+            patch("openhop_core.hardware.sx1262_wrapper.asyncio.sleep", late_sleep),
+        ):
+            assert await radio._execute_transmission(12345) is False
+        assert now == 1.0
+        assert mock_lora.busyCheck.call_count <= 2
+        mock_lora.getIrqStatus.assert_not_called()
 
 
 class TestTraceDiagnostics:

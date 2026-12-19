@@ -568,11 +568,20 @@ class SX126x(BaseLoRa):
         if busy_pin is None:
             return False  # Assume not busy to continue
 
-        t = time.time()
-        while busy_pin.read():  # periphery: read() returns True for HIGH
-            if (time.time() - t) > (timeout / 1000):
+        if not busy_pin.read():  # periphery: read() returns True for HIGH
+            return False
+        # A zero timeout is a single fresh sample, not a blocking command wait.
+        if timeout <= 0:
+            return True
+
+        deadline = time.monotonic() + timeout / 1000
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 return True
-        return False
+            time.sleep(min(0.0005, remaining))
+            if not busy_pin.read():
+                return False
 
     def setFallbackMode(self, fallbackMode):
         self.setRxTxFallbackMode(fallbackMode)
