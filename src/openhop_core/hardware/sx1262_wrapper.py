@@ -1099,10 +1099,8 @@ class SX1262Radio(LoRaRadio):
                 self.lora.IQ_STANDARD,
             )
 
-            # Configure RX interrupts and gain
-            rx_mask = self._get_rx_irq_mask()
+            # request() arms RX interrupts; preserve the full clear and gain setup.
             self.lora.clearIrqStatus(0xFFFF)
-            self.lora.setDioIrqParams(rx_mask, rx_mask, self.lora.IRQ_NONE, self.lora.IRQ_NONE)
             self.lora.setRxGain(self.lora.RX_GAIN_BOOSTED)
 
             self._apply_rx_sensitivity_fix()
@@ -1585,9 +1583,7 @@ class SX1262Radio(LoRaRadio):
                 await asyncio.sleep(self.RADIO_TIMING_DELAY)
 
             self.lora.clearIrqStatus(0xFFFF)
-            rx_mask = self._get_rx_irq_mask()
-            self.lora.setDioIrqParams(rx_mask, rx_mask, self.lora.IRQ_NONE, self.lora.IRQ_NONE)
-
+            # request() owns RX IRQ routing before issuing SetRx.
             self.lora.request(self.lora.RX_CONTINUOUS)
             await asyncio.sleep(self.RADIO_TIMING_DELAY)
 
@@ -1858,9 +1854,7 @@ class SX1262Radio(LoRaRadio):
             self._num_floor_samples = 0
             self._floor_sample_sum = 0.0
             self._noise_floor_samples = []
-            rx_mask = self._get_rx_irq_mask()
             self.lora.clearIrqStatus(0xFFFF)
-            self.lora.setDioIrqParams(rx_mask, rx_mask, self.lora.IRQ_NONE, self.lora.IRQ_NONE)
             self.lora.request(self.lora.RX_CONTINUOUS)
             time.sleep(self._RADIO_TIMING_DELAY)
             self.lora.clearIrqStatus(0xFFFF)
@@ -2397,14 +2391,19 @@ class SX1262Radio(LoRaRadio):
                 await asyncio.sleep(0.001)  # Let interrupt config settle
 
                 self.lora.clearIrqStatus(0xFFFF)
-                rx_mask = self._get_rx_irq_mask()
-                self.lora.setDioIrqParams(rx_mask, rx_mask, self.lora.IRQ_NONE, self.lora.IRQ_NONE)
                 await asyncio.sleep(0.001)
                 if acquired_tx_lock or not self._tx_lock.locked():
+                    # request() arms RX IRQs only when we actually resume RX.
                     self.lora.request(self.lora.RX_CONTINUOUS)
                     await asyncio.sleep(
                         self.RADIO_TIMING_DELAY
                     )  # Give hardware time to enter RX mode
+                else:
+                    # TX still owns the radio: preserve routing without starting RX.
+                    rx_mask = self._get_rx_irq_mask()
+                    self.lora.setDioIrqParams(
+                        rx_mask, rx_mask, self.lora.IRQ_NONE, self.lora.IRQ_NONE
+                    )
 
                 # Step 7: Final interrupt clear to start fresh
                 self.lora.clearIrqStatus(0xFFFF)

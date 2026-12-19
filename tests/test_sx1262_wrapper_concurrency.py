@@ -858,10 +858,16 @@ class TestTransmissionLifecycle:
     async def test_restore_rx_mode_follows_datasheet_order(self, radio, mock_lora):
         """Datasheet 14.3: standby, SetDioIrqParams, SetRx - and the RF switch
         connected before the chip starts listening."""
+        from openhop_core.hardware.lora.LoRaRF.SX126x import SX126x
+
         calls = []
         mock_lora.setStandby.side_effect = lambda *a, **k: calls.append("standby")
         mock_lora.setDioIrqParams.side_effect = lambda *a, **k: calls.append("irq_params")
-        mock_lora.request.side_effect = lambda *a, **k: calls.append("set_rx")
+        mock_lora._dio = 1
+        mock_lora._txen = -1
+        mock_lora.request.side_effect = lambda timeout: SX126x.request(mock_lora, timeout)
+        mock_lora._irqSetup.side_effect = lambda mask: SX126x._irqSetup(mock_lora, mask)
+        mock_lora.setRx.side_effect = lambda *a, **k: calls.append("set_rx")
         radio._control_tx_rx_pins = lambda tx_mode: calls.append("rf_switch")
 
         await radio._restore_rx_mode()
@@ -872,6 +878,81 @@ class TestTransmissionLifecycle:
     async def test_restore_rx_mode_exception_swallowed(self, radio, mock_lora):
         mock_lora.clearIrqStatus.side_effect = RuntimeError("SPI failure")
         await radio._restore_rx_mode()  # must not propagate
+
+    @pytest.mark.parametrize(
+        "phase", ["begin", "restore", "retune", "cad", "cad_locked", "cad_error"]
+    )
+    @pytest.mark.parametrize("dio", [1, 2, 3])
+    async def test_rx_irq_setup_has_one_owner_and_preserves_clears(
+        self, radio, mock_lora, phase, dio
+    ):
+        """Exercise real SDK request/IRQ encoding; a mocked request hides duplicate writes."""
+        from openhop_core.hardware.lora.LoRaRF.SX126x import SX126x
+
+        commands = []
+        chip = SX126x()
+        chip._txen = -1
+        chip.setRfIrqPin(dio)
+        mock_lora.RX_CONTINUOUS = chip.RX_CONTINUOUS
+        chip.busyCheck = lambda: False
+        chip.set_spi_transport(
+            SimpleNamespace(xfer2=lambda data: commands.append(tuple(data)) or [0] * len(data))
+        )
+        mock_lora.clearIrqStatus.side_effect = chip.clearIrqStatus
+        mock_lora.setDioIrqParams.side_effect = chip.setDioIrqParams
+        mock_lora.request.side_effect = chip.request
+        radio._gpio_manager._backend = "periphery"
+
+        if phase == "begin":
+            radio._initialized = False
+            with (
+                patch("openhop_core.hardware.sx1262_wrapper.SX126x", return_value=mock_lora),
+                patch.object(radio, "_bind_instance_spi_transport"),
+                patch.object(radio, "_rx_irq_background_task", new_callable=AsyncMock),
+            ):
+                assert radio.begin() is True
+                await radio._rx_irq_task
+        elif phase == "restore":
+            await radio._restore_rx_mode()
+        elif phase == "retune":
+            assert radio._apply_radio_params(869618000, 62500, 8, 8) is True
+        else:
+            arm_cad_completion(radio, detected=False)
+            if phase == "cad_locked":
+                await radio._tx_lock.acquire()
+            elif phase == "cad_error":
+                mock_lora.setCad.side_effect = RuntimeError("CAD SPI failure")
+            assert (
+                await radio.perform_cad(timeout=0.1, respect_tx_lock=phase != "cad_locked") is False
+            )
+
+        # Exact clear values AND placement relative to SetRx remain unchanged.
+        sequence = [c for c in commands if c[0] in (0x02, 0x82)]
+        clear_all = (0x02, 0xFF, 0xFF)
+        clear_sdk = (0x02, 0x03, 0xFF)
+        set_rx = (0x82, 0xFF, 0xFF, 0xFF)
+        expected = [clear_all, clear_sdk, set_rx]
+        if phase in ("retune", "cad", "cad_error"):
+            expected = [clear_all] + expected + [clear_all]
+        elif phase == "cad_locked":
+            expected = [clear_all] * 3
+        assert sequence == expected
+
+        routes = [c for c in commands if c[0] == 0x08 and c[1:3] == (0x02, 0x7E)]
+        assert len(routes) == 1
+        # The no-resume CAD branch retains its explicit DIO1 routing.
+        selected_dio = 1 if phase == "cad_locked" else dio
+        expected_routes = [0] * 6
+        expected_routes[(selected_dio - 1) * 2 : selected_dio * 2] = [0x02, 0x7E]
+        assert routes[0][3:] == tuple(expected_routes)
+        if phase == "cad_locked":
+            mock_lora.request.assert_not_called()
+            assert radio._tx_lock.locked()
+            radio._tx_lock.release()
+        else:
+            mock_lora.request.assert_called_once_with(mock_lora.RX_CONTINUOUS)
+            assert not radio._tx_lock.locked()
+            assert commands.index(routes[0]) < commands.index(set_rx)
 
     @pytest.mark.parametrize("phase", ["rx_restore", "cad_cleanup", "tx_prepare"])
     @pytest.mark.parametrize("backend", ["periphery", "gpiod", None])
