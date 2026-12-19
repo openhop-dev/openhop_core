@@ -1703,6 +1703,10 @@ class SX1262Radio(LoRaRadio):
         if self._pending_rx_irq_status:
             return
 
+        # Give 500ms quiet time after any packet activity before touching SPI.
+        if now - self._last_packet_activity < 0.5:
+            return
+
         # Skip during in-flight RX activity indicated by hardware IRQ flags.
         rx_activity_mask = (
             self.lora.IRQ_PREAMBLE_DETECTED
@@ -1713,10 +1717,6 @@ class SX1262Radio(LoRaRadio):
         )
         irq_status = self.lora.getIrqStatus()
         if irq_status & rx_activity_mask:
-            return
-
-        # Give 500ms quiet time after any packet activity
-        if now - self._last_packet_activity < 0.5:
             return
 
         self._last_sample_check = now

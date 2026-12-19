@@ -1555,9 +1555,44 @@ class TestNoiseFloorSampling:
 
     def test_no_sample_within_500ms_of_last_packet(self, radio):
         radio._last_packet_activity = 50.0
-        with patch("openhop_core.hardware.sx1262_wrapper.time.time", return_value=50.3):
-            radio._sample_noise_floor()
+        radio._last_sample_check = 40.0  # A sample is due, but traffic blocks it.
+        for tick in range(1, 50):
+            with patch(
+                "openhop_core.hardware.sx1262_wrapper.time.time",
+                return_value=50.0 + tick / 100.0,
+            ):
+                radio._sample_noise_floor()
+        radio.lora.getIrqStatus.assert_not_called()
         radio.lora.getRssiInst.assert_not_called()
+        assert radio._last_sample_check == 40.0
+        assert radio._num_floor_samples == 0
+
+    def test_quiet_boundary_preserves_irq_guard_and_sample_interval(self, radio, mock_lora):
+        radio._last_packet_activity = 50.0
+        radio._last_sample_check = 40.0
+        mock_lora.getRssiInst.return_value = 160  # -80 dBm
+        with patch("openhop_core.hardware.sx1262_wrapper.time.time", return_value=50.5):
+            mock_lora.getIrqStatus.return_value = IRQ_PREAMBLE_DETECTED
+            radio._sample_noise_floor()
+            mock_lora.getRssiInst.assert_not_called()
+            assert radio._last_sample_check == 40.0
+
+            mock_lora.getIrqStatus.return_value = IRQ_NONE
+            radio._sample_noise_floor()
+        assert mock_lora.getIrqStatus.call_count == 2
+        mock_lora.getRssiInst.assert_called_once()
+        assert radio._last_sample_check == 50.5
+        assert radio._noise_floor == -80.0
+
+        with patch("openhop_core.hardware.sx1262_wrapper.time.time", return_value=55.49):
+            radio._sample_noise_floor()
+        assert mock_lora.getIrqStatus.call_count == 2
+        mock_lora.getRssiInst.assert_called_once()
+        with patch("openhop_core.hardware.sx1262_wrapper.time.time", return_value=55.5):
+            radio._sample_noise_floor()
+        assert mock_lora.getIrqStatus.call_count == 3
+        assert mock_lora.getRssiInst.call_count == 2
+        assert radio._num_floor_samples == 2
 
     def test_rate_limit_enforced_at_5_seconds(self, radio, mock_lora):
         radio._last_sample_check = 100.0
