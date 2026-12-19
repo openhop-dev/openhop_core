@@ -16,7 +16,7 @@ import threading
 import time
 from typing import Callable, Dict, Optional
 
-from .gfsk import RECEIVE, ModemGfskSession
+from .gfsk import ENTER, RECEIVE, ModemGfskSession
 from .protocol_constants import (
     AGC_INTERVAL_MAX_SEC,
     CMD_AGC_INTERVAL_RESP,
@@ -116,13 +116,17 @@ class FrameRfControls:
             return None
         return value
 
-    async def open_gfsk_rx(self) -> ModemGfskSession:
+    async def open_gfsk_rx(
+        self, *, permitted: Optional[Callable[[], bool]] = None
+    ) -> ModemGfskSession:
         """Temporarily listen on the modem's 915 MHz preset using the existing worker."""
-        return await ModemGfskSession(self, duplex=False).open()
+        return await ModemGfskSession(self, duplex=False).open(permitted=permitted)
 
-    async def open_gfsk_duplex(self) -> ModemGfskSession:
+    async def open_gfsk_duplex(
+        self, *, permitted: Optional[Callable[[], bool]] = None
+    ) -> ModemGfskSession:
         """Explicitly request preset-3 TX/RX. No fallback to an RX-only lease."""
-        return await ModemGfskSession(self, duplex=True).open()
+        return await ModemGfskSession(self, duplex=True).open(permitted=permitted)
 
     def _dispatch_gfsk(self, cmd: int, payload: bytes) -> bool:
         """Consume GFSK events even outside leases; never forward them as LoRa."""
@@ -428,6 +432,13 @@ class FrameRfControls:
                     return None
                 with self._response_lock:
                     if generation != self._rf_generation:
+                        return None
+                    if (
+                        cmd == ENTER
+                        and expect in self._response_data
+                        and CMD_ERROR in self._response_data
+                    ):
+                        # Conflicting terminals cannot authorize another ENTER.
                         return None
                     if err_evt.is_set() and self._response_data.get(CMD_ERROR) is not None:
                         return (CMD_ERROR, self._response_data[CMD_ERROR])

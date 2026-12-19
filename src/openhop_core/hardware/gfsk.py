@@ -12,6 +12,19 @@ from . import protocol_constants as w
 
 ENTER, STATUS, RENEW, EXIT, STATE, RECEIVE, TX, RESULT = range(0xA0, 0xA8)
 TTL_MS = 30000
+# Span a latched SF7/BW62.5 header guard without overriding modem admission.
+_ENTER_BACKOFF = (0.10, 0.20, 0.40, 0.80)
+_ENTER_RETRY_WINDOW = 2.0
+
+
+class GfskCommandRejected(RuntimeError):
+    """An explicit one-byte modem refusal, not a timeout or a malformed reply."""
+
+    def __init__(self, command: int, code: int, generation: int):
+        self.command, self.code = command, code
+        self.generation = generation
+        self.restored = False
+        super().__init__(f"Modem rejected GFSK command 0x{command:02X}: 0x{code:02X}")
 
 
 @dataclass(frozen=True)
@@ -38,6 +51,7 @@ class ModemGfskSession:
         self._lock = asyncio.Lock()
         self._renew_at = self._expires = 0.0
         self._config = None
+        self._refusal: int | None = None
         self._entered = False
 
     @property
@@ -56,19 +70,21 @@ class ModemGfskSession:
         if not self._on_link():
             raise RuntimeError("Modem GFSK session is no longer on its original link")
 
-    async def _request(self, cmd, data=b"", expect=STATE):
+    async def _request(self, cmd, data=b"", expect=STATE, *, permitted=None):
         self._check()
         reply = await self.radio._rf_transact_async(
-            cmd, data, expect, 2.0, generation=self.generation, permitted=self._on_link
+            cmd, data, expect, 2.0, generation=self.generation, permitted=permitted or self._on_link
         )
         self._check()
+        if reply and reply[0] == w.CMD_ERROR and len(reply[1]) == 1:
+            raise GfskCommandRejected(cmd, reply[1][0], self.generation)
         if not reply or reply[0] != expect:
             raise RuntimeError("Modem did not confirm GFSK command")
         return reply[1]
 
-    async def _state(self, command, payload=b"", active=False):
+    async def _state(self, command, payload=b"", active=False, *, permitted=None):
         before = time.monotonic()
-        data = await self._request(command, payload)
+        data = await self._request(command, payload, permitted=permitted)
         if len(data) != 8:
             raise RuntimeError("Invalid modem GFSK status")
         version, mode, preset, features, left, _ = struct.unpack("<BBBBHH", data)
@@ -87,7 +103,51 @@ class ModemGfskSession:
             self._expires = before + left / 1000
             self._renew_at = before + 10
 
-    async def open(self) -> "ModemGfskSession":
+    async def _enter(self, request: bytes, permitted: Callable[[], bool] | None) -> None:
+        deadline = time.monotonic() + _ENTER_RETRY_WINDOW
+
+        def may_enter():
+            return (
+                self._on_link()
+                and not self.radio._stop_event.is_set()
+                and time.monotonic() < deadline
+                and (permitted is None or permitted())
+            )
+
+        def authorize_write():
+            # Checked again after waiting for the command lock / executor.
+            if not may_enter():
+                return False
+            self._refusal = None
+            self._entered = True  # A partial write or lost reply must be reconciled.
+            return True
+
+        for delay in (*_ENTER_BACKOFF, None):
+            if not may_enter():
+                raise RuntimeError("Modem ENTER admission expired or cancelled")
+            try:
+                await self._state(ENTER, request, True, permitted=authorize_write)
+                return
+            except GfskCommandRejected as exc:
+                self._entered = False
+                self._refusal = exc.code
+                if (
+                    exc.code != w.ERR_CHANNEL_BUSY
+                    or delay is None
+                    or time.monotonic() + delay >= deadline
+                ):
+                    raise
+                await asyncio.sleep(delay)
+                if not may_enter():
+                    raise
+            except RuntimeError as exc:
+                # If a retry was denied at the writer, the last definite
+                # refusal still stands. Never do this for a partial write.
+                if self._refusal is not None and self._on_link():
+                    raise GfskCommandRejected(ENTER, self._refusal, self.generation) from exc
+                raise
+
+    async def open(self, *, permitted: Callable[[], bool] | None = None) -> "ModemGfskSession":
         async with self.radio._tx_lock:
             if not self.radio._gfsk_ready(duplex=self.duplex):
                 raise RuntimeError("GFSK requires a live modem and authenticated TCP for duplex")
@@ -107,13 +167,15 @@ class ModemGfskSession:
                 self._config = await self._request(w.CMD_GET_CONFIG, expect=w.CMD_CONFIG_RESP)
                 if len(self._config) != w.RADIO_CONFIG_SIZE:
                     raise RuntimeError("Cannot snapshot LoRa configuration")
-                self._entered = True  # even a lost reply must be unwound
                 request = struct.pack("<BBH", 1, 3, TTL_MS) + self.cookie
-                await self._state(ENTER, request + (b"\x01" if self.duplex else b""), True)
+                await self._enter(request + (b"\x01" if self.duplex else b""), permitted)
                 return self
-            except BaseException:
+            except BaseException as exc:
                 try:
+                    owned = self._on_link()
                     await self.close()
+                    if isinstance(exc, GfskCommandRejected) and exc.command == ENTER:
+                        exc.restored = owned and self.generation == self.radio._rf_generation
                 except Exception:
                     # The caller must not report handback on an ambiguous link.
                     if self.generation == self.radio._rf_generation:
@@ -217,6 +279,10 @@ class ModemGfskSession:
                         # TTL expiry and a modem-side TX fault may have restored
                         # LoRa already. Require a fresh idle response on this link.
                         await self._state(STATUS)
+                elif self._refusal is not None:
+                    # A rejected ENTER never granted the cookie. Do not EXIT it.
+                    await self._state(STATUS)
+                if self._entered or self._refusal is not None:
                     if (
                         await self._request(w.CMD_GET_CONFIG, expect=w.CMD_CONFIG_RESP)
                         != self._config
@@ -224,4 +290,6 @@ class ModemGfskSession:
                         raise RuntimeError("Modem LoRa settings changed during handover")
             finally:
                 self._entered = False
-                self.radio._gfsk_session = None
+                self._refusal = None
+                if self.radio._gfsk_session is self:
+                    self.radio._gfsk_session = None

@@ -106,6 +106,7 @@ class WirePeer:
         self.cfg = struct.pack("<IIBBbHB", 910525000, 62500, 7, 5, 18, 18, 32)
         self.frames = []
         self.answer = None
+        self.exchange = None
         self.radio = TCPLoRaRadio("127.0.0.1", token="test")
 
     async def __aenter__(self):
@@ -164,6 +165,8 @@ class WirePeer:
                     if self.answer
                     else w.build_frame(0xA7, payload[:6] + struct.pack("<BI", 0, 700))
                 )
+            if self.exchange is not None:
+                response = self.exchange(cmd, response)
             self.writer.write(response)
             await self.writer.drain()
 
@@ -476,3 +479,240 @@ async def test_inventory_capabilities_are_non_probing_and_generation_bound():
         p.radio._rf_retire_link()
         assert p.radio.cached_gfsk_caps() is None
         assert len(p.frames) == 1
+
+
+TRANSPORTS = [WirePeer, pytest.param(SerialPeer, marks=usb_only)]
+
+
+def refuse_enter(code, count=None):
+    def exchange(cmd, normal):
+        nonlocal count
+        if cmd == 0xA0 and count != 0:
+            if count is not None:
+                count -= 1
+            return w.build_frame(w.CMD_ERROR, bytes([code]))
+        if cmd == 0xA3 and count is None:
+            return w.build_frame(w.CMD_ERROR, b"\x09")  # no owner to release
+        return normal
+
+    return exchange
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", TRANSPORTS)
+@pytest.mark.parametrize("code", [14, 3, 6, 9, 16])
+async def test_explicit_enter_refusal_is_preserved_without_exit(backend, code):
+    async with backend() as p:
+        p.frames.clear()
+        p.exchange = refuse_enter(code)
+        with pytest.raises(RuntimeError) as exc:
+            await p.radio.open_gfsk_duplex()
+        commands = [cmd for cmd, _, _ in p.frames]
+        assert 0xA3 not in commands, commands
+        assert (exc.value.command, exc.value.code) == (0xA0, code)
+        assert exc.value.restored and p.radio._gfsk_session is None
+        assert commands == [0x14, 0xA1, 0x11] + [0xA0] * (5 if code == 14 else 1) + [0xA1, 0x11]
+        assert not p.sends and p.radio._rx_thread.is_alive()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", TRANSPORTS)
+@pytest.mark.parametrize("duplex", [False, True])
+async def test_busy_then_enter_uses_same_link_and_request(backend, duplex):
+    async with backend() as p:
+        p.flags, p.expect_tx = (3 if duplex else 1), duplex
+        p.exchange = refuse_enter(14, 2)
+        generation = p.radio._rf_generation
+        session = await (p.radio.open_gfsk_duplex() if duplex else p.radio.open_gfsk_rx())
+        attempts = [(b, t) for cmd, b, t in p.frames if cmd == 0xA0]
+        assert len(attempts) == 3 and len({b for b, _ in attempts}) == 1
+        assert all(b[1] - a[1] >= 0.05 for a, b in zip(attempts, attempts[1:]))
+        assert not any(cmd == 0xA3 for cmd, _, _ in p.frames)
+        await session.close()
+        assert [cmd for cmd, _, _ in p.frames].count(0xA3) == 1
+        assert p.radio._rf_generation == generation and not p.sends
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", TRANSPORTS)
+@pytest.mark.parametrize("stop", ["task", "owner", "link", "shutdown"])
+async def test_busy_backoff_cancelled_before_next_write(backend, stop, monkeypatch):
+    from openhop_core.hardware import gfsk
+
+    sleeping = asyncio.Event()
+    resume = asyncio.Event()
+    original_sleep = asyncio.sleep
+    allowed = True
+
+    async def gated(delay):
+        if delay == gfsk._ENTER_BACKOFF[0]:
+            sleeping.set()
+            await resume.wait()
+        else:
+            await original_sleep(delay)
+
+    async with backend() as p:
+        p.exchange = refuse_enter(14)
+        monkeypatch.setattr(gfsk.asyncio, "sleep", gated)
+        operation = asyncio.create_task(p.radio.open_gfsk_duplex(permitted=lambda: allowed))
+        await asyncio.wait_for(sleeping.wait(), 2)
+        if stop == "task":
+            operation.cancel()
+        elif stop == "owner":
+            allowed = False
+        elif stop == "link":
+            p.radio._rf_retire_link()
+        else:
+            p.radio._stop_event.set()
+        resume.set()
+        with pytest.raises(asyncio.CancelledError if stop == "task" else RuntimeError):
+            await asyncio.wait_for(operation, 3)
+        cmds = [cmd for cmd, _, _ in p.frames]
+        assert cmds.count(0xA0) == 1 and 0xA3 not in cmds and not p.sends
+        assert p.radio._gfsk_session is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", TRANSPORTS)
+@pytest.mark.parametrize("malformed", [b"", b"\x0e\x01"])
+async def test_uncertain_enter_result_still_exits_once(backend, malformed):
+    async with backend() as p:
+        p.exchange = lambda cmd, normal: (
+            w.build_frame(w.CMD_ERROR, malformed) if cmd == 0xA0 else normal
+        )
+        with pytest.raises(RuntimeError, match="did not confirm"):
+            await p.radio.open_gfsk_duplex()
+        commands = [cmd for cmd, _, _ in p.frames]
+        assert commands.count(0xA0) == 1 and commands[-2:] == [0xA3, 0x11] and not p.sends
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", TRANSPORTS)
+async def test_lost_enter_result_quarantined_and_reconciled(backend, monkeypatch):
+    from openhop_core.hardware import frame_rf_frontend as rf
+
+    # Keep the production timeout; shorten only the guard against late replies.
+    monkeypatch.setattr(rf, "_RF_QUARANTINE_GRACE_S", 0.05)
+    async with backend() as p:
+        p.exchange = lambda cmd, normal: b"" if cmd == 0xA0 else normal
+        with pytest.raises(RuntimeError, match="did not confirm"):
+            await p.radio.open_gfsk_duplex()
+        commands = [cmd for cmd, _, _ in p.frames]
+        assert commands.count(0xA0) == 1 and commands[-2:] == [0xA3, 0x11]
+        assert p.radio._gfsk_session is None and not p.sends
+
+
+@pytest.mark.asyncio
+async def test_mismatch_after_confirmed_refusal_does_not_claim_safe_return():
+    from openhop_core.hardware.gfsk import GfskCommandRejected
+
+    async with WirePeer() as p:
+
+        def result(cmd, normal):
+            if cmd == 0xA0:
+                p.cfg = bytes(len(p.cfg))
+                return w.build_frame(w.CMD_ERROR, b"\x06")
+            return normal
+
+        p.exchange = result
+        with pytest.raises(GfskCommandRejected) as err:
+            await p.radio.open_gfsk_duplex()
+        assert not err.value.restored and not p.radio._initialized
+        assert not any(cmd == 0xA3 for cmd, _, _ in p.frames)
+
+
+@pytest.mark.asyncio
+async def test_cancel_enter_in_flight_late_confirmation_requires_exit():
+    async with WirePeer() as p:
+        entered = asyncio.Event()
+
+        def delay(cmd, normal):
+            if cmd == 0xA0:
+                entered.set()
+                asyncio.get_running_loop().call_later(0.03, p.writer.write, normal)
+                return b""
+            return normal
+
+        p.exchange = delay
+        operation = asyncio.create_task(p.radio.open_gfsk_duplex())
+        await asyncio.wait_for(entered.wait(), 1)
+        operation.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(operation, 2)
+        cmds = [cmd for cmd, _, _ in p.frames]
+        assert cmds.count(0xA0) == 1 and cmds[-2:] == [0xA3, 0x11]
+        assert p.radio._gfsk_session is None and not p.sends
+
+
+@pytest.mark.asyncio
+async def test_conflicting_enter_terminals_are_not_a_definitive_refusal():
+    async with WirePeer() as p:
+
+        def conflict(cmd, normal):
+            if cmd == 0xA0:
+                # Both events in one loop turn, before the waiter can resume.
+                p.radio._dispatch_frame(0xA4, normal[4:-2])
+                p.radio._dispatch_frame(w.CMD_ERROR, b"\x0e")
+                return b""
+            return normal
+
+        p.exchange = conflict
+        with pytest.raises(RuntimeError):
+            await p.radio.open_gfsk_duplex()
+        cmds = [cmd for cmd, _, _ in p.frames]
+        assert cmds.count(0xA0) == 1 and cmds[-2:] == [0xA3, 0x11]
+
+
+@pytest.mark.asyncio
+async def test_enter_budget_expires_in_command_queue_without_sending_or_losing_refusal(monkeypatch):
+    from openhop_core.hardware import gfsk
+
+    async with WirePeer() as p:
+        p.exchange = refuse_enter(14)
+        # Simulate executor contention between a valid retry and the actual write.
+        writer = p.radio._rf_transact_async
+        attempts = 0
+
+        async def queued(cmd, *args, **kwargs):
+            nonlocal attempts
+            if cmd == 0xA0:
+                attempts += 1
+                if attempts == 2:
+                    await asyncio.sleep(0.25)
+            return await writer(cmd, *args, **kwargs)
+
+        monkeypatch.setattr(p.radio, "_rf_transact_async", queued)
+        monkeypatch.setattr(gfsk, "_ENTER_RETRY_WINDOW", 0.2)
+        with pytest.raises(gfsk.GfskCommandRejected) as err:
+            await p.radio.open_gfsk_duplex()
+        assert err.value.restored and err.value.code == 14
+        cmds = [cmd for cmd, _, _ in p.frames]
+        assert cmds.count(0xA0) == 1 and 0xA3 not in cmds and cmds[-2:] == [0xA1, 0x11]
+
+
+@pytest.mark.asyncio
+async def test_backoff_spans_latched_header_on_62k5_sf7(monkeypatch):
+    from openhop_core.hardware import gfsk
+
+    # RadioLib 7.8.1, explicit LoRa header, CR 4/5, preamble 32: the modem
+    # accepts at 1373 ms on an unchanged header-valid flag. Model time rather
+    # than requiring CI scheduling delays to be smaller than the safety margin.
+    elapsed_ms = 0
+    original_sleep = asyncio.sleep
+
+    async def advance(delay):
+        nonlocal elapsed_ms
+        elapsed_ms += round(delay * 1000)
+        await original_sleep(0)
+
+    def channel(cmd, normal):
+        if cmd == 0xA0 and elapsed_ms < 1373:
+            return w.build_frame(w.CMD_ERROR, b"\x0e")
+        return normal
+
+    async with WirePeer() as p:
+        monkeypatch.setattr(gfsk.asyncio, "sleep", advance)
+        p.exchange = channel
+        lease = await p.radio.open_gfsk_duplex()
+        assert 1373 <= elapsed_ms < 2000 and not p.sends
+        await lease.close()
