@@ -2809,6 +2809,104 @@ class TestBusyReadiness:
         mock_lora.getIrqStatus.assert_not_called()
 
 
+class TestManualChipSelect:
+    @pytest.mark.parametrize("operation", ["write", "read"])
+    @pytest.mark.parametrize("transport_api", ["xfer2", "transfer"])
+    @pytest.mark.parametrize(
+        "fault_stage,release_fails",
+        [
+            (None, False),
+            ("assert", False),
+            ("transfer", False),
+            ("cancel", False),
+            (None, True),
+            ("assert", True),
+            ("transfer", True),
+            ("cancel", True),
+        ],
+    )
+    def test_manual_cs_cleanup_preserves_result_or_original_failure(
+        self, operation, transport_api, fault_stage, release_fails
+    ):
+        from openhop_core.hardware.lora.LoRaRF.SX126x import SX126x
+
+        class CancelledTransfer(BaseException):
+            pass
+
+        original = CancelledTransfer() if fault_stage == "cancel" else OSError("original failure")
+        release_error = OSError("release failure")
+        events = []
+
+        def write_cs(high):
+            events.append(("cs", high))
+            if not high and fault_stage == "assert":
+                raise original
+            if high and release_fails:
+                raise release_error
+
+        def transfer(payload):
+            events.append(("spi", payload))
+            if fault_stage in ("transfer", "cancel"):
+                raise original
+            return [0, 0x24, 0, 1]
+
+        chip = SX126x()
+        chip._cs_define = 8
+        chip.set_gpio_manager(SimpleNamespace(_pins={8: SimpleNamespace(write=write_cs)}))
+        chip.set_spi_transport(SimpleNamespace(**{transport_api: transfer}))
+        chip.busyCheck = Mock(return_value=False)
+
+        def invoke():
+            if operation == "write":
+                return chip._writeBytes(0x08, (1, 2, 3), 3)
+            return chip._readBytes(0x12, 3)
+
+        error = original if fault_stage else release_error if release_fails else None
+        if error is not None:
+            with pytest.raises(type(error)) as exc:
+                invoke()
+            assert exc.value is error
+        else:
+            assert invoke() == (None if operation == "write" else (0x24, 0, 1))
+
+        payload = [0x08, 1, 2, 3] if operation == "write" else [0x12, 0, 0, 0]
+        expected = [("cs", False), ("cs", True)]
+        if fault_stage != "assert":
+            expected.insert(1, ("spi", payload))
+        assert events == expected
+        chip.busyCheck.assert_called_once_with()
+
+    @pytest.mark.parametrize("operation", ["write", "read"])
+    @pytest.mark.parametrize("transport_api", ["xfer2", "transfer"])
+    @pytest.mark.parametrize("busy", [False, True])
+    def test_auto_cs_and_busy_skip_never_toggle_manual_pin(self, operation, transport_api, busy):
+        from openhop_core.hardware.lora.LoRaRF.SX126x import SX126x
+
+        chip = SX126x()
+        # Cover hardware-CS transfer failure and manual-CS pre-transfer rejection.
+        chip._cs_define = 8 if busy else -1
+        pin = SimpleNamespace(write=Mock())
+        chip.set_gpio_manager(SimpleNamespace(_pins={8: pin}))
+        failure = OSError("transport failed")
+        transfer = Mock(side_effect=failure)
+        chip.set_spi_transport(SimpleNamespace(**{transport_api: transfer}))
+        chip.busyCheck = Mock(return_value=busy)
+
+        with pytest.raises(TimeoutError if busy else OSError) as exc:
+            if operation == "write":
+                chip._writeBytes(0x08, (1, 2, 3), 3)
+            else:
+                chip._readBytes(0x12, 3)
+
+        pin.write.assert_not_called()
+        chip.busyCheck.assert_called_once_with()
+        if busy:
+            transfer.assert_not_called()
+        else:
+            assert exc.value is failure
+            transfer.assert_called_once()
+
+
 class TestTraceDiagnostics:
     @pytest.mark.parametrize(
         "response,expected",

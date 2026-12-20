@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -178,3 +179,77 @@ def test_irq_delivers_packet_when_low_between_header_and_rx_done_is_missed(initi
 
     assert delivered == [b"received packet"]
     assert chip.flags == 0
+
+
+@pytest.mark.parametrize("operation", ["write", "read"])
+@pytest.mark.parametrize("fail_second_chunk", [False, True])
+def test_sdk_manual_cs_spans_ch341_chunks_and_releases_after_usb_failure(
+    operation, fail_second_chunk
+):
+    from openhop_core.hardware.ch341.ch341_async import CH341SPIError
+    from openhop_core.hardware.ch341.ch341_gpio_manager import CH341GPIOManager
+    from openhop_core.hardware.lora.LoRaRF.SX126x import SX126x
+    from openhop_core.hardware.transports.ch341_spi_transport import CH341SPITransport
+    from openhop_core.hardware.transports.spi_transport import SPITransportError
+
+    # Use the real bridge/pin/transport implementations; replace only USB I/O.
+    bridge = object.__new__(CH341Async)
+    bridge._operation_lock = threading.Lock()
+    bridge._transfer_lock = threading.Lock()
+    bridge.gpio_state = bridge.gpio_dir = 0x3F
+    events = []
+    chunk_reads = 0
+
+    def usb_write(packet, *, timeout_ms):
+        if packet[0] == 0xA8:
+            assert manager.is_spi_active()
+            assert not bridge.gpio_state & 1
+            events.append(("chunk", len(packet) - 1))
+        elif packet[0] == 0xAB:
+            events.append(("cs", bool(bridge.gpio_state & 1)))
+        else:
+            pytest.fail("Unexpected USB command")
+
+    def usb_read(length, *, timeout_ms):
+        nonlocal chunk_reads
+        chunk_reads += 1
+        assert manager.is_spi_active()
+        assert not bridge.gpio_state & 1
+        if fail_second_chunk and chunk_reads == 2:
+            raise CH341SPIError("simulated second-chunk read failure")
+        return bytes([0x80] * length)
+
+    bridge._bulk_write_all = usb_write
+    bridge._bulk_read_exact = usb_read
+    manager = CH341GPIOManager(ch341_device=bridge)
+    assert manager.setup_output_pin(0, initial_value=True)
+    events.clear()  # Exclude one-time direction/idle setup from the transaction.
+
+    transport = CH341SPITransport(auto_setup_gpio=False, set_as_global_gpio=False)
+    transport._ch341 = bridge
+    transport._is_open = True
+    chip = SX126x()
+    chip._busy = -1
+    chip._cs_define = 0
+    chip.set_gpio_manager(manager)
+    chip.set_spi_transport(transport)
+
+    def invoke():
+        if operation == "write":
+            return chip._writeBytes(0x0E, tuple(range(70)), 70)
+        return chip._readBytes(0x1E, 68, address=(0, 0), nAddress=2)
+
+    if fail_second_chunk:
+        with pytest.raises(SPITransportError, match="simulated second-chunk read failure"):
+            invoke()
+        assert events == [("cs", False), ("chunk", 31), ("chunk", 31), ("cs", True)]
+    else:
+        assert invoke() == (None if operation == "write" else (1,) * 68)
+        assert events == [("cs", False), ("chunk", 31), ("chunk", 31), ("chunk", 9), ("cs", True)]
+
+    # Both the software SPI-active guard and bridge GPIO shadow must become idle.
+    assert manager._pins[0].read_cached() is True
+    assert not manager.is_spi_active()
+    assert bridge.gpio_state & 1
+    assert not bridge._operation_lock.locked()
+    assert not bridge._transfer_lock.locked()

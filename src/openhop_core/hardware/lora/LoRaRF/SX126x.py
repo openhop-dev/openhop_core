@@ -1740,9 +1740,19 @@ class SX126x(BaseLoRa):
         # Use manual CS control only if explicitly set
         if self._cs_define != -1:
             gm = self._gpio()
-            _get_output(self._cs_define, gm).write(False)
-            _xfer(buf)
-            _get_output(self._cs_define, gm).write(True)
+            cs_pin = _get_output(self._cs_define, gm)
+            try:
+                cs_pin.write(False)
+                _xfer(buf)
+            except BaseException:
+                # Release once after the whole transfer; preserve its original error.
+                try:
+                    cs_pin.write(True)
+                except Exception:
+                    logger.warning("Failed to release manual chip select", exc_info=True)
+                raise
+            else:
+                cs_pin.write(True)
         else:
             # Let SPI driver handle CS automatically
             _xfer(buf)
@@ -1780,9 +1790,19 @@ class SX126x(BaseLoRa):
         # Use manual CS control only if explicitly set
         if self._cs_define != -1:
             gm = self._gpio()
-            _get_output(self._cs_define, gm).write(False)
-            feedback = _xfer(buf)
-            _get_output(self._cs_define, gm).write(True)
+            cs_pin = _get_output(self._cs_define, gm)
+            try:
+                cs_pin.write(False)
+                feedback = _xfer(buf)
+            except BaseException:
+                # Release once after the whole transfer; preserve its original error.
+                try:
+                    cs_pin.write(True)
+                except Exception:
+                    logger.warning("Failed to release manual chip select", exc_info=True)
+                raise
+            else:
+                cs_pin.write(True)
         else:
             # Let SPI driver handle CS automatically
             feedback = _xfer(buf)
