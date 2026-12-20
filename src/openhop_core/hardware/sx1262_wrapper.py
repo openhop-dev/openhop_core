@@ -1686,7 +1686,17 @@ class SX1262Radio(LoRaRadio):
 
                 # Setup TX interrupts AFTER CAD checks (CAD changes interrupt config)
                 self._setup_tx_interrupts()
-                await asyncio.sleep(self.RADIO_TIMING_DELAY)
+                # Native SPI with configured BUSY gates commands; DIO2 owns RF switching.
+                # Retain the margin for polling and manual/unknown RF frontends.
+                if not (
+                    getattr(self._gpio_manager, "_backend", None) == "periphery"
+                    and self.busy_pin is not None
+                    and self.busy_pin >= 0
+                    and self.use_dio2_rf
+                    and self.txen_pin == -1
+                    and self.rxen_pin == -1
+                ):
+                    await asyncio.sleep(self.RADIO_TIMING_DELAY)
                 self.lora.setTxPower(self.tx_power, self.lora.TX_POWER_SX1262)
 
                 if not await self._execute_transmission(driver_timeout):

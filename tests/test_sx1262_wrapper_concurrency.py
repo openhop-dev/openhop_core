@@ -682,6 +682,144 @@ class TestRxTxLocking:
 class TestTransmissionLifecycle:
     """End-to-end and component-level transmission correctness."""
 
+    @pytest.mark.parametrize(
+        "backend,dio2_rf,txen,rxen,busy_pin,skip_pause",
+        [
+            ("periphery", True, -1, -1, 20, True),
+            ("periphery", False, -1, -1, 20, False),
+            ("periphery", True, 6, -1, 20, False),
+            ("periphery", True, -1, 7, 20, False),
+            ("periphery", True, -1, -1, -1, False),
+            ("periphery", True, -1, -1, None, False),
+            ("gpiod", True, -1, -1, 20, False),
+            ("ch341", True, -1, -1, 20, False),
+            ("unknown", True, -1, -1, 20, False),
+            (None, True, -1, -1, 20, False),
+        ],
+    )
+    @pytest.mark.parametrize("busy_reads", [0, 2])
+    @pytest.mark.parametrize("bandwidth,tx_power", [(125000, 14), (500000, 22)])
+    async def test_send_tx_irq_pause_only_skipped_for_native_dio2_switch(
+        self,
+        radio,
+        backend,
+        dio2_rf,
+        txen,
+        rxen,
+        busy_pin,
+        skip_pause,
+        busy_reads,
+        bandwidth,
+        tx_power,
+    ):
+        """Keep real SDK BUSY guards and IRQ/PA/SetTx commands on the send path."""
+        from openhop_core.hardware.lora.LoRaRF.SX126x import SX126x
+
+        trace = []
+
+        class BusyPin:
+            remaining = 0
+            high = False
+
+            def read(self):
+                self.high = self.remaining > 0
+                self.remaining = max(0, self.remaining - 1)
+                trace.append(("busy", self.high))
+                return self.high
+
+        busy = BusyPin()
+
+        class SPI:
+            irq = IRQ_CAD_DONE
+            tx_status_reads = None
+
+            def xfer2(self, data):
+                assert not busy.high, "SPI command issued while chip BUSY"
+                trace.append(("spi", tuple(data)))
+                busy.remaining = busy_reads if busy_pin == 20 else 0
+                busy.high = bool(busy.remaining)
+                response = [0] * len(data)
+                if data[0] == 0x12:
+                    if self.tx_status_reads is not None:
+                        self.tx_status_reads += 1
+                        if self.tx_status_reads == 2:
+                            self.irq |= IRQ_TX_DONE
+                    response[-2:] = [self.irq >> 8, self.irq & 0xFF]
+                elif data[0] == 0x02:
+                    self.irq &= ~((data[1] << 8) | data[2])
+                elif data[0] == 0x83:
+                    self.tx_status_reads = 0
+                elif data[0] == 0x11:
+                    response[-1] = SX126x.LORA_MODEM
+                return response
+
+        chip = SX126x()
+        chip._busy = busy_pin
+        chip._cs_define = chip._txen = -1
+        chip._bw = bandwidth
+        chip.set_gpio_manager(SimpleNamespace(_pins={20: busy}))
+        chip.set_spi_transport(SPI())
+        radio.lora = chip
+        radio.lbt_enabled = False
+        radio.bandwidth = bandwidth
+        radio.tx_power = tx_power
+        radio.busy_pin = busy_pin
+        radio.use_dio2_rf = dio2_rf
+        radio.txen_pin, radio.rxen_pin = txen, rxen
+        radio._gpio_manager._backend = backend
+        payload = b"payload"
+        real_sleep = asyncio.sleep
+
+        async def record_sleep(delay):
+            trace.append(("sleep", delay))
+            await real_sleep(0)
+
+        with patch("openhop_core.hardware.sx1262_wrapper.asyncio.sleep", record_sleep):
+            result = await radio.send(payload)
+
+        assert result["lbt_attempts"] == 0
+        commands = [event[1] for event in trace if event[0] == "spi"]
+        tx_command = next(c for c in commands if c[0] == 0x83)
+        before_tx = commands[: commands.index(tx_command) + 1]
+        assert [c[0] for c in before_tx] == [
+            0x80,
+            0x0E,
+            0x8C,
+            0x08,
+            0x12,
+            0x02,
+            0x0D,
+            0x95,
+            0x8E,
+            0x11,
+            0x1D,
+            0x0D,
+            0x83,
+        ]
+        assert before_tx[1:6] == [
+            (0x0E, 0, *payload),
+            (0x8C, 0, radio.preamble_length, 0, len(payload), 1, 0, 0, 0, 0),
+            (0x08, 0x03, 0x81, 0x03, 0x81, 0, 0, 0, 0),
+            (0x12, 0, 0, 0),
+            (0x02, 0, IRQ_CAD_DONE),
+        ]
+        assert [c for c in commands if c[0] == 0x02] == [
+            (0x02, 0, IRQ_CAD_DONE),
+            (0x02, 0, IRQ_TX_DONE),
+            (0x02, 0xFF, 0xFF),
+            (0x02, 0x03, 0xFF),
+        ]
+        irq_clear = trace.index(("spi", (0x02, 0, IRQ_CAD_DONE)))
+        pa_start = trace.index(("spi", (0x0D, 0x08, 0xE7, 0x38)))
+        transition = trace[irq_clear + 1 : pa_start]
+        if busy_pin == 20:
+            assert ("busy", False) in transition
+            assert (("busy", True) in transition) is bool(busy_reads)
+        else:
+            assert not [event for event in transition if event[0] == "busy"]
+        pauses = [event for event in transition if event[0] == "sleep"]
+        assert pauses == ([] if skip_pause else [("sleep", radio.RADIO_TIMING_DELAY)])
+
     async def test_send_applies_bw500_workaround_before_set_tx(self, radio, mock_lora):
         from openhop_core.hardware.lora.LoRaRF.SX126x import SX126x
 
