@@ -365,15 +365,18 @@ class TestInterruptHandlerDispatch:
 
     @pytest.mark.parametrize("error", [OSError("SPI bus error"), TimeoutError("BUSY 0x12")])
     @pytest.mark.parametrize("tx_busy", [False, True])
-    def test_irq_read_error_cannot_signal_tx_success(self, radio, error, tx_busy):
-        """Retain idle RX wakeups, but require a real completion indication for TX."""
+    @pytest.mark.parametrize("pending_rx", [IRQ_NONE, IRQ_RX_DONE])
+    def test_irq_read_error_cannot_signal_tx_success(self, radio, error, tx_busy, pending_rx):
+        """A failed read may wake already-latched RX, never invent completion."""
         radio.lora.getIrqStatus.side_effect = error
         radio._tx_buffer_busy = tx_busy
+        radio._pending_rx_irq_status = pending_rx
         radio._tx_done_event.clear()
         radio._rx_done_event.clear()
         radio._handle_interrupt()
         assert not radio._tx_done_event.is_set()
-        assert radio._rx_done_event.is_set() is (not tx_busy)
+        assert radio._rx_done_event.is_set() is (bool(pending_rx) and not tx_busy)
+        assert radio._pending_rx_irq_status == pending_rx
 
     def test_irq_error_preserves_verified_tx_completion(self, radio):
         radio._tx_done_event.set()
@@ -388,8 +391,14 @@ class TestInterruptHandlerDispatch:
         assert radio._rx_done_event.is_set()
 
     def test_irq_clears_hardware_status_register(self, radio, mock_lora):
+        status = {"irq": IRQ_RX_DONE}
+        mock_lora.getIrqStatus.side_effect = lambda: status["irq"]
+        mock_lora.clearIrqStatus.side_effect = (
+            lambda mask: status.update(irq=status["irq"] & ~mask)
+        )
         _inject_irq(radio, IRQ_RX_DONE)
-        mock_lora.clearIrqStatus.assert_called_once_with(0xFFFF)
+        assert status["irq"] == IRQ_NONE
+        assert radio._pending_rx_irq_status == IRQ_RX_DONE
 
     def test_last_irq_status_stored(self, radio):
         radio._last_irq_status = 0
@@ -1470,9 +1479,12 @@ class TestRxBackgroundTask:
         except (asyncio.CancelledError, Exception):
             pass
 
-    async def test_rx_mode_restored_after_packet(self, radio, mock_lora):
-        await self._run_task_with(radio, irq_flags=IRQ_RX_DONE, callback=lambda _: None)
-        mock_lora.request.assert_called_with(mock_lora.RX_CONTINUOUS)
+    async def test_packet_delivery_does_not_restart_continuous_rx(self, radio, mock_lora):
+        received = []
+        radio.rx_callback = received.append
+        await self._run_task_with(radio, irq_flags=IRQ_RX_DONE, until=lambda: received)
+        assert received == [b"data"]
+        mock_lora.request.assert_not_called()
 
     async def test_rssi_and_snr_updated_on_rx_done(self, radio, mock_lora):
         mock_lora.getSignalMetrics.return_value = (-85.0, 7.5, -87.0)
@@ -2782,7 +2794,7 @@ class TestTraceDiagnostics:
         ):
             radio._handle_interrupt()
         mock_lora.getIrqStatus.assert_called_once_with()
-        mock_lora.clearIrqStatus.assert_called_once_with(0xFFFF)
+        mock_lora.clearIrqStatus.assert_called_once_with(IRQ_CAD_DONE | IRQ_HEADER_ERR)
         assert radio._cad_event.is_set() and radio._rx_done_event.is_set()
         assert radio._pending_rx_irq_status == IRQ_HEADER_ERR
         snapshots = [r.getMessage() for r in caplog.records if "[IRQ] snapshot" in r.getMessage()]
@@ -4399,3 +4411,306 @@ class TestHandleInterruptIdempotency:
         radio._handle_interrupt()
 
         assert radio._last_irq_status == IRQ_CRC_ERR
+
+
+class TestContinuousRxIrqSafety:
+    @pytest.fixture
+    def irq_register(self, radio, mock_lora, mock_gpio):
+        """Model sticky IRQ bits; keep the real SDK receive-start side effects."""
+        from openhop_core.hardware.lora.LoRaRF.SX126x import SX126x
+
+        register = {"irq": IRQ_NONE, "rx_commands": []}
+        mock_lora.getIrqStatus.side_effect = lambda: register["irq"]
+        mock_lora.clearIrqStatus.side_effect = (
+            lambda mask: register.update(irq=register["irq"] & ~mask)
+        )
+        mock_gpio._backend = "periphery"
+        mock_gpio.read_pin.side_effect = lambda _pin: bool(register["irq"])
+        mock_lora.readRegister.return_value = [0x10]  # Received header declares CRC.
+        mock_lora._dio = 1
+        mock_lora._txen = -1
+        mock_lora._rxGain = SX126x.RX_GAIN_BOOSTED
+        mock_lora.RX_CONTINUOUS = SX126x.RX_CONTINUOUS
+        mock_lora._irqSetup.side_effect = lambda mask: SX126x._irqSetup(mock_lora, mask)
+        mock_lora.request.side_effect = lambda timeout: SX126x.request(mock_lora, timeout)
+        mock_lora.setRx.side_effect = lambda timeout: register["rx_commands"].append(timeout)
+        return register
+
+    @pytest.mark.parametrize(
+        "terminal,header_crc,expected_packets,expected_errors",
+        [
+            (IRQ_RX_DONE, True, [b"test"], 0),
+            (IRQ_RX_DONE | IRQ_CRC_ERR, True, [], 1),
+            (IRQ_HEADER_ERR, True, [], 0),
+            (IRQ_RX_DONE, False, [], 1),
+        ],
+        ids=["received", "crc-error", "header-error", "no-payload-crc"],
+    )
+    async def test_consuming_terminal_preserves_unhandled_next_header(
+        self, radio, mock_lora, irq_register, terminal, header_crc,
+        expected_packets, expected_errors,
+    ):
+        """Old-frame consumption must not clear a following frame's unread IRQ."""
+        received = []
+        radio.rx_callback = received.append
+        mock_lora.readRegister.return_value = [0x10 if header_crc else 0]
+        irq_register["irq"] = terminal
+        radio._handle_interrupt()
+
+        # Hardware advances while its next GPIO callback is still queued.
+        irq_register["irq"] = IRQ_HEADER_VALID
+        task = asyncio.create_task(radio._rx_irq_background_task())
+        try:
+            await _wait_condition(
+                lambda: radio._pending_rx_irq_status == 0 and not radio._is_receiving_packet
+            )
+            assert irq_register["irq"] == IRQ_HEADER_VALID or radio._rx_header_at > 0
+            assert irq_register["rx_commands"] == []
+            radio._handle_interrupt()
+            assert radio._rx_header_at > 0
+            assert received == expected_packets
+            assert radio.crc_error_count == expected_errors
+            await radio._drain_pending_rx_irq_before_buffer_reuse()
+            assert received == expected_packets
+        finally:
+            radio._initialized = False
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    async def test_consuming_old_frame_does_not_rearm_latched_next_header(
+        self, radio, irq_register,
+    ):
+        """A header already handled before the consumer must keep receiving."""
+        received = []
+        radio.rx_callback = received.append
+        irq_register["irq"] = IRQ_RX_DONE
+        radio._handle_interrupt()
+        irq_register["irq"] = IRQ_HEADER_VALID
+        radio._handle_interrupt()
+        next_header_at = radio._rx_header_at
+        assert next_header_at > 0
+
+        task = asyncio.create_task(radio._rx_irq_background_task())
+        try:
+            await _wait_condition(lambda: received == [b"test"])
+            assert irq_register["rx_commands"] == []
+            assert radio._rx_header_at == next_header_at
+            await radio._drain_pending_rx_irq_before_buffer_reuse()
+            assert received == [b"test"]
+        finally:
+            radio._initialized = False
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    async def test_irq_arriving_during_acknowledgement_is_serviced_without_new_edge(
+        self, radio, mock_lora, irq_register,
+    ):
+        """Preserve and service a different bit that keeps the shared DIO high."""
+        irq_register["irq"] = IRQ_PREAMBLE_DETECTED
+        first_read = True
+
+        def read_irq():
+            nonlocal first_read
+            observed = irq_register["irq"]
+            if first_read:
+                first_read = False
+                irq_register["irq"] |= IRQ_HEADER_VALID
+            return observed
+
+        mock_lora.getIrqStatus.side_effect = read_irq
+        radio._handle_interrupt()
+        await _wait_condition(lambda: radio._rx_header_at > 0, timeout=0.1, interval=0.001)
+        assert irq_register["irq"] == IRQ_NONE
+        assert radio._pending_rx_irq_status == IRQ_NONE
+
+    async def test_asserted_dio_without_irq_flags_does_not_spin(
+        self, radio, mock_lora, mock_gpio, irq_register,
+    ):
+        """An asserted/disconnected pin alone must not sustain IRQ callbacks."""
+        mock_gpio.read_pin.side_effect = None
+        mock_gpio.read_pin.return_value = True
+        radio._handle_interrupt()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert mock_lora.getIrqStatus.call_count == 1
+
+    async def test_pending_irq_rechecks_are_coalesced_across_handler_calls(
+        self, radio, mock_lora, irq_register,
+    ):
+        """Multiple handler entries must not each queue another GPIO-high drain."""
+        irq_register["irq"] = IRQ_PREAMBLE_DETECTED
+
+        def acknowledge_and_raise_next(mask):
+            irq_register["irq"] = (
+                IRQ_HEADER_VALID if mask == IRQ_PREAMBLE_DETECTED else IRQ_PREAMBLE_DETECTED
+            )
+
+        mock_lora.clearIrqStatus.side_effect = acknowledge_and_raise_next
+        try:
+            for _ in range(3):
+                radio._handle_interrupt()
+            previous_reads = mock_lora.getIrqStatus.call_count
+            await asyncio.sleep(0)
+            assert mock_lora.getIrqStatus.call_count - previous_reads == 1
+        finally:
+            radio._shutting_down = True
+            radio._initialized = False
+            await asyncio.sleep(0)
+
+    @pytest.mark.parametrize("action", ["cleanup", "shutdown", "replace-loop"])
+    async def test_queued_irq_recheck_does_not_touch_abandoned_radio(
+        self, radio, mock_lora, mock_gpio, irq_register, action,
+    ):
+        """A follow-up belongs to the live radio and loop that queued it."""
+        mock_lora.getIrqStatus.side_effect = None
+        mock_lora.getIrqStatus.return_value = IRQ_PREAMBLE_DETECTED
+        mock_gpio.read_pin.side_effect = None
+        mock_gpio.read_pin.return_value = True
+        radio._handle_interrupt()
+        original_loop = radio._event_loop
+        replacement_loop = None
+        try:
+            if action == "cleanup":
+                radio.cleanup()
+            elif action == "shutdown":
+                radio._shutting_down = True
+            else:
+                replacement_loop = asyncio.new_event_loop()
+                radio._event_loop = replacement_loop
+            previous_reads = mock_lora.getIrqStatus.call_count
+            for _ in range(2):
+                await asyncio.sleep(0)
+            assert mock_lora.getIrqStatus.call_count == previous_reads
+        finally:
+            radio._shutting_down = True
+            radio._initialized = False
+            radio._event_loop = original_loop
+            if replacement_loop is not None:
+                replacement_loop.close()
+            await asyncio.sleep(0)
+
+    async def test_chattering_irq_yields_to_timers_with_one_followup_per_turn(
+        self, radio, mock_lora, mock_gpio, irq_register,
+    ):
+        """Continued IRQ activity must not become a synchronous unbounded drain."""
+        mock_lora.getIrqStatus.side_effect = None
+        mock_lora.getIrqStatus.return_value = IRQ_PREAMBLE_DETECTED
+        mock_gpio.read_pin.side_effect = None
+        mock_gpio.read_pin.return_value = True
+        timer_fired = asyncio.Event()
+        timer = asyncio.get_running_loop().call_later(0, timer_fired.set)
+        try:
+            radio._handle_interrupt()
+            for _ in range(3):
+                previous_reads = mock_lora.getIrqStatus.call_count
+                await asyncio.sleep(0)
+                assert mock_lora.getIrqStatus.call_count - previous_reads == 1
+            assert timer_fired.is_set()
+        finally:
+            timer.cancel()
+            radio._shutting_down = True
+            radio._initialized = False
+            await asyncio.sleep(0)
+
+    @pytest.mark.parametrize("fault", [0xFFFF, OSError("SPI read failed")])
+    async def test_irq_read_fault_does_not_redeliver_consumed_packet(
+        self, radio, mock_lora, irq_register, fault,
+    ):
+        """A stale last IRQ is not another packet after its latch was consumed."""
+        received = []
+        radio.rx_callback = received.append
+        irq_register["irq"] = IRQ_RX_DONE
+        radio._handle_interrupt()
+        task = asyncio.create_task(radio._rx_irq_background_task())
+        try:
+            await _wait_condition(lambda: received == [b"test"])
+            assert radio._pending_rx_irq_status == IRQ_NONE
+            if isinstance(fault, Exception):
+                mock_lora.getIrqStatus.side_effect = fault
+            else:
+                irq_register["irq"] = fault
+            radio._handle_interrupt()
+            await asyncio.sleep(0.02)
+            assert received == [b"test"]
+            assert mock_lora.readBuffer.call_count == 1
+        finally:
+            radio._initialized = False
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    @pytest.mark.parametrize(
+        "terminal,expected_packets,expected_errors",
+        [
+            (IRQ_RX_DONE | IRQ_TIMEOUT, [b"test"], 0),
+            (IRQ_CRC_ERR | IRQ_TIMEOUT, [], 1),
+        ],
+        ids=["packet-and-timeout", "crc-and-timeout"],
+    )
+    async def test_combined_rx_timeout_recovers_without_clearing_next_header(
+        self, radio, mock_lora, irq_register, terminal, expected_packets, expected_errors,
+    ):
+        """Claiming RX terminal bits must retain a real timeout needing recovery."""
+        received = []
+        radio.rx_callback = received.append
+
+        def start_rx(timeout):
+            irq_register["rx_commands"].append(timeout)
+            irq_register["irq"] |= IRQ_HEADER_VALID
+
+        mock_lora.setRx.side_effect = start_rx
+        irq_register["irq"] = terminal
+        radio._handle_interrupt()
+        task = asyncio.create_task(radio._rx_irq_background_task())
+        try:
+            await _wait_condition(
+                lambda: radio._pending_rx_irq_status == 0 and not radio._is_receiving_packet
+            )
+            assert irq_register["rx_commands"] == [0xFFFFFF]
+            assert irq_register["irq"] == IRQ_HEADER_VALID or radio._rx_header_at > 0
+            radio._handle_interrupt()
+            assert radio._rx_header_at > 0
+            assert received == expected_packets
+            assert radio.crc_error_count == expected_errors
+        finally:
+            radio._initialized = False
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    @pytest.mark.parametrize("fault", [OSError("SPI read failed"), 0xFFFF])
+    async def test_transient_irq_read_fault_services_asserted_line_without_new_edge(
+        self, radio, mock_lora, irq_register, fault,
+    ):
+        """One fresh native IRQ read can recover a flag hidden by a bad snapshot."""
+        irq_register["irq"] = IRQ_HEADER_VALID
+        mock_lora.getIrqStatus.side_effect = [fault, IRQ_HEADER_VALID]
+        radio._handle_interrupt()
+        await _wait_condition(lambda: radio._rx_header_at > 0, timeout=0.1, interval=0.001)
+        assert irq_register["irq"] == IRQ_NONE
+        assert mock_lora.getIrqStatus.call_count == 2
+        assert not radio._tx_done_event.is_set()
+        assert not radio._cad_event.is_set()
+
+    @pytest.mark.parametrize("fault", [OSError("SPI read failed"), 0xFFFF])
+    async def test_persistent_irq_read_fault_stops_after_one_fresh_read(
+        self, radio, mock_lora, irq_register, fault,
+    ):
+        """A stuck asserted line plus unreadable SPI must not become a retry loop."""
+        irq_register["irq"] = IRQ_HEADER_VALID
+        if isinstance(fault, Exception):
+            mock_lora.getIrqStatus.side_effect = fault
+        else:
+            mock_lora.getIrqStatus.side_effect = None
+            mock_lora.getIrqStatus.return_value = fault
+        radio._handle_interrupt()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert mock_lora.getIrqStatus.call_count == 2
+        assert not radio._tx_done_event.is_set()
+        assert not radio._cad_event.is_set()
+        assert radio._pending_rx_irq_status == IRQ_NONE
+        assert radio._rx_activity_at == 0
+        assert radio._rx_header_at == 0

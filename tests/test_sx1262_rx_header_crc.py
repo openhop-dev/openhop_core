@@ -24,11 +24,16 @@ def _header_crc(radio, on: bool):
 
 
 async def _finish_rx_cycle(radio):
-    def stop_after_rearm(_mode):
+    try:
+        await _conc._wait_condition(
+            lambda: not radio._pending_rx_irq_status
+            and not radio._rx_done_event.is_set()
+            and not radio._is_receiving_packet
+        )
+    finally:
         radio._initialized = False
-
-    radio.lora.request.side_effect = stop_after_rearm
-    await asyncio.wait_for(radio._rx_irq_task, timeout=1)
+        radio._rx_irq_task.cancel()
+        await asyncio.gather(radio._rx_irq_task, return_exceptions=True)
 
 
 async def _rx_cycle(radio, irq_flags, payload=b"data"):

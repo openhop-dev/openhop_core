@@ -232,6 +232,7 @@ class SX1262Radio(LoRaRadio):
 
         # Track event loop for thread-safe interrupt handling
         self._event_loop = None
+        self._irq_recheck_loop = None
         self._shutting_down = False
 
         # Store CAD results from interrupt handler
@@ -362,6 +363,28 @@ class SX1262Radio(LoRaRadio):
         finally:
             on_complete()
 
+    def _recheck_interrupt(self, loop, retry_on_error):
+        """Service an asserted native DIO once, yielding between IRQ snapshots."""
+        if self._irq_recheck_loop is not loop:
+            return
+        self._irq_recheck_loop = None
+        if self._event_loop is loop:
+            self._handle_interrupt(retry_on_error=retry_on_error)
+
+    def _queue_irq_recheck(self, retry_on_error=True):
+        """Coalesce native DIO checks; polling backends already repeat HIGH."""
+        loop = self._event_loop
+        if (
+            not self._shutting_down
+            and getattr(self._gpio_manager, "_backend", None) == "periphery"
+            and loop is not None
+            and not loop.is_closed()
+            and self._irq_recheck_loop is not loop
+            and self._gpio_manager.read_pin(self.irq_pin_number)
+        ):
+            loop.call_soon(self._recheck_interrupt, loop, retry_on_error)
+            self._irq_recheck_loop = loop
+
     def _safe_radio_operation(
         self, operation_name: str, operation_func, success_msg: str = None
     ) -> bool:
@@ -415,10 +438,13 @@ class SX1262Radio(LoRaRadio):
             updated_value,
         )
 
-    def _handle_interrupt(self):
+    def _handle_interrupt(self, retry_on_error=True):
         """instance method interrupt handler"""
 
+        irqStat = None
         try:
+            if self._shutting_down:
+                return
             if not self._initialized or not self.lora:
                 logger.warning("Interrupt called but radio not initialized")
                 return
@@ -427,24 +453,29 @@ class SX1262Radio(LoRaRadio):
             irq_read_started = time.monotonic() if trace_irq else 0.0
             irqStat = self.lora.getIrqStatus()
             irq_read_finished = time.monotonic() if trace_irq else 0.0
+            if irqStat == 0xFFFF:
+                raise RuntimeError("Invalid IRQ status 0xFFFF")
             # Snapshot before this IRQ's own bits are latched below, or a single
             # read carrying both a terminal and a marker flags itself.
             unread = self._pending_rx_irq_status & self.lora.IRQ_RX_DONE
 
-            # Preserve packet-bearing RX terminal IRQs in software before the
-            # hardware IRQ status is cleared.
-            rx_packet_irq_mask = (
+            # Preserve RX terminal IRQs before clearing hardware status. A
+            # timeout belongs to RX only before the TX buffer is committed.
+            rx_terminal_irq_mask = (
                 self.lora.IRQ_RX_DONE | self.lora.IRQ_CRC_ERR | self.lora.IRQ_HEADER_ERR
             )
-            if irqStat & rx_packet_irq_mask:
+            if not self._tx_buffer_busy:
+                rx_terminal_irq_mask |= self.lora.IRQ_TIMEOUT
+            if irqStat & rx_terminal_irq_mask:
                 if unread:
                     logger.warning(
                         f"[RX] Packet lost: unread RX_DONE overwritten by " f"IRQ 0x{irqStat:04X}"
                     )
-                self._pending_rx_irq_status |= irqStat & rx_packet_irq_mask
+                self._pending_rx_irq_status |= irqStat & rx_terminal_irq_mask
 
             if irqStat != 0:
-                self.lora.clearIrqStatus(0xFFFF)
+                # A different IRQ can arrive after the snapshot while RX continues.
+                self.lora.clearIrqStatus(irqStat)
                 self._last_irq_status = irqStat
             if irqStat & self.lora.IRQ_TX_DONE:
                 _trace("[TX] TX_DONE interrupt (0x{:04X})".format(self.lora.IRQ_TX_DONE))
@@ -557,11 +588,22 @@ class SX1262Radio(LoRaRadio):
                     self._rx_header_at,
                 )
 
+            # Native rising-edge delivery needs another check if a newly raised
+            # flag kept DIO high during acknowledgement (Semtech RadioIrqProcess).
+            # Polling backends already repeat asserted levels. Queue at most one
+            # native check, with one snapshot per turn so RX/TX tasks can progress.
+            if irqStat:
+                self._queue_irq_recheck()
+
         except Exception as e:
             logger.error(f"IRQ handler error: {e}")
             # A failed read cannot confirm TX_DONE; completion polling may still recover.
-            if not self._tx_buffer_busy:
+            if not self._tx_buffer_busy and self._pending_rx_irq_status:
                 self._rx_done_event.set()
+            # One fresh read can recover a transient fault without a new edge.
+            # Do not retry a failed acknowledgement or sustain a fault loop.
+            if retry_on_error and irqStat in (None, 0xFFFF):
+                self._queue_irq_recheck(retry_on_error=False)
 
     def _last_rx_had_crc(self) -> bool:
         """Whether the last received explicit header declared a payload CRC.
@@ -581,7 +623,7 @@ class SX1262Radio(LoRaRadio):
             return True
 
     async def _drain_pending_rx_irq_before_buffer_reuse(self) -> None:
-        """Drain latched packet-bearing RX IRQ state before CAD/TX buffer reuse."""
+        """Drain latched RX terminal state before CAD/TX buffer reuse."""
         if not self._pending_rx_irq_status:
             return
 
@@ -617,7 +659,10 @@ class SX1262Radio(LoRaRadio):
                 # wake-up too, so the event is counted and delivered once.
                 self._pending_rx_irq_status = 0
                 self._last_irq_status &= ~(
-                    self.lora.IRQ_RX_DONE | self.lora.IRQ_CRC_ERR | self.lora.IRQ_HEADER_ERR
+                    self.lora.IRQ_RX_DONE
+                    | self.lora.IRQ_CRC_ERR
+                    | self.lora.IRQ_HEADER_ERR
+                    | self.lora.IRQ_TIMEOUT
                 )
                 self._rx_done_event.clear()
 
@@ -677,7 +722,7 @@ class SX1262Radio(LoRaRadio):
                         callback_packet_data = None
                         try:
                             async with self._rx_lock:
-                                # Claim the latched packet-bearing RX bits under the RX
+                                # Claim the latched RX terminal bits under the RX
                                 # lock: _last_irq_status may already have been overwritten
                                 # by a later PREAMBLE_DETECTED/HEADER_VALID, and claiming
                                 # here stops the pre-TX/CAD drain consuming the same event.
@@ -685,6 +730,7 @@ class SX1262Radio(LoRaRadio):
                                     self.lora.IRQ_RX_DONE
                                     | self.lora.IRQ_CRC_ERR
                                     | self.lora.IRQ_HEADER_ERR
+                                    | self.lora.IRQ_TIMEOUT
                                 )
                                 self._pending_rx_irq_status &= ~claimed_rx_irq
                                 irqStat = claimed_rx_irq or self._last_irq_status
@@ -806,7 +852,7 @@ class SX1262Radio(LoRaRadio):
                                 elif irqStat & self.lora.IRQ_HEADER_ERR:
                                     logger.warning(
                                         f"[RX] Header error detected (0x{irqStat:04X}) - "
-                                        "corrupted header, restoring RX mode"
+                                        "corrupted header"
                                     )
                                 elif irqStat & self.lora.IRQ_PREAMBLE_DETECTED:
                                     logger.debug("[RX] Preamble detected - packet incoming")
@@ -819,10 +865,13 @@ class SX1262Radio(LoRaRadio):
                                 else:
                                     logger.debug("[RX] Other interrupt: 0x%04X", irqStat)
 
-                                if not self._tx_lock.locked():
+                                # Continuous RX automatically seeks the next frame
+                                # after RX_DONE/CRC/header errors (datasheet 13.1.5).
+                                # Only a timeout needs RX recovery here; rearming a
+                                # running receiver would also clear its new IRQs.
+                                if irqStat & self.lora.IRQ_TIMEOUT and not self._tx_lock.locked():
                                     try:
                                         self.lora.request(self.lora.RX_CONTINUOUS)
-                                        self.lora.clearIrqStatus(0xFFFF)
                                         await asyncio.sleep(self.RADIO_TIMING_DELAY)
                                         if logger.isEnabledFor(TRACE_LEVEL):
                                             _trace(
@@ -831,7 +880,7 @@ class SX1262Radio(LoRaRadio):
                                             )
                                     except Exception as e:
                                         logger.error(f"Failed to restore RX mode: {e}")
-                                else:
+                                elif irqStat & self.lora.IRQ_TIMEOUT:
                                     logger.debug(
                                         f"[RX] Skipped RX restore after IRQ 0x{irqStat:04X}"
                                         " — TX lock held, send() will restore RX on completion"
@@ -2609,6 +2658,7 @@ class SX1262Radio(LoRaRadio):
         self._shutting_down = True
         self._supersede_pending_configure()
         self._event_loop = None
+        self._irq_recheck_loop = None
         self._interrupt_setup = False
 
         if hasattr(self, "_rx_irq_task") and self._rx_irq_task is not None:
