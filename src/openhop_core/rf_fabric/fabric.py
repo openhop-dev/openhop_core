@@ -7,6 +7,7 @@ explicit radio for TX. Each physical callback yields one ``RFIngress`` with one
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 from collections import OrderedDict
@@ -87,6 +88,10 @@ class RFFabric:
         self._tx_selector: Optional[TxSelector] = None
         self._tx_selector_takes_rx = False
         self._armed = False
+        self._tx_pending: dict[str, set[asyncio.Event]] = {}
+        self._reservation = None
+        self._paused: frozenset[str] = frozenset()
+        self._rx_epochs: dict[str, object] = {}
         # Latest delivered reception metrics (for FabricRadio get_last_*).
         self._last_rssi: int = 0
         self._last_snr: float = 0.0
@@ -135,6 +140,8 @@ class RFFabric:
 
     def register_radio(self, radio: Any, *, radio_id: str = "radio0") -> None:
         """Register a radio endpoint under a unique ``radio_id``."""
+        if self._reservation is not None:
+            raise RuntimeError("Cannot change fabric membership during a reservation")
         if not radio_id:
             raise ValueError("radio_id must be a non-empty string")
         if radio_id in self._radios:
@@ -157,6 +164,8 @@ class RFFabric:
 
     def unregister_radio(self, radio_id: Optional[str] = None) -> None:
         """Detach one radio (by id) or all radios when ``radio_id`` is None."""
+        if self._reservation is not None:
+            raise RuntimeError("Cannot change fabric membership during a reservation")
         if radio_id is None:
             for rid in list(self._radios.keys()):
                 self._unbind_one(rid)
@@ -170,6 +179,50 @@ class RFFabric:
         self._unbind_one(radio_id, radio)
         if self._default_radio_id == radio_id:
             self._default_radio_id = next(iter(self._radios.keys()), None)
+
+    async def reserve_radio(self, radio_id: str, *, pause_all: bool = False) -> object:
+        """Fence mesh traffic without changing membership, selectors or default ID.
+
+        Call from the fabric event loop. The returned token, not the configured
+        ID alone, is needed to reattach the endpoint after external use.
+        """
+        if self._reservation is not None:
+            raise RuntimeError("Fabric is already reserved")
+        self.get_radio(radio_id)
+        token = object()
+        self._reservation = (token, radio_id)
+        self._paused = frozenset(self._radios if pause_all else (radio_id,))
+        # Stop admitting new frames before yielding. Cancellation of the
+        # waiter must never cancel a physical send that's already in flight.
+        pending = [event for rid in self._paused for event in self._tx_pending.get(rid, ())]
+        try:
+            for event in pending:
+                await event.wait()
+        except BaseException:
+            self._paused = frozenset()
+            self._reservation = None
+            raise
+        if self._armed:
+            for rid in self._paused:
+                self._unbind_one(rid)
+        return token
+
+    def return_radio(self, token: object, radio: Any = None) -> None:
+        """Restore the same endpoint or a replacement under its original ID."""
+        if self._reservation is None or self._reservation[0] is not token:
+            raise RuntimeError("Stale fabric reservation")
+        _, rid = self._reservation
+        if radio is not None and any(radio is r for k, r in self._radios.items() if k != rid):
+            raise RuntimeError("Replacement already belongs to a different radio")
+        if self._armed:
+            # No admission until every callback is installed successfully.
+            for key in self._paused:
+                target = radio if key == rid and radio is not None else self._radios[key]
+                self._bind_one(key, target)
+        if radio is not None:
+            self._radios[rid] = radio
+        self._paused = frozenset()
+        self._reservation = None
 
     def set_default_radio(self, radio_id: str) -> None:
         if radio_id not in self._radios:
@@ -203,7 +256,8 @@ class RFFabric:
         """Bind fabric RX callbacks on every registered radio."""
         self._armed = True
         for radio_id, radio in self._radios.items():
-            self._bind_one(radio_id, radio)
+            if radio_id not in self._paused:
+                self._bind_one(radio_id, radio)
 
     def disarm(self) -> None:
         """Unbind fabric RX callbacks from every registered radio."""
@@ -227,6 +281,7 @@ class RFFabric:
         )
 
     def _unbind_one(self, radio_id: str, radio: Any = None) -> None:
+        self._rx_epochs.pop(radio_id, None)
         target = radio if radio is not None else self._radios.get(radio_id)
         if target is None or not hasattr(target, "set_rx_callback"):
             return
@@ -240,12 +295,15 @@ class RFFabric:
             )
 
     def _make_rx_handler(self, radio_id: str):
+        epoch = self._rx_epochs[radio_id] = object()
+
         def _handler(
             data: bytes,
             rssi: Optional[int] = None,
             snr: Optional[float] = None,
         ) -> None:
-            self._on_radio_rx(radio_id, data, rssi, snr)
+            if radio_id not in self._paused and self._rx_epochs.get(radio_id) is epoch:
+                self._on_radio_rx(radio_id, data, rssi, snr)
 
         return _handler
 
@@ -351,10 +409,21 @@ class RFFabric:
         Non-dict results are returned unchanged for legacy radios.
         """
         rid = self.resolve_tx_radio_id(data, radio_id, rx_radio_id=rx_radio_id)
+        if rid in self._paused:
+            return None  # Never substitute a different frequency/route.
         radio = self._radios[rid]
         if not hasattr(radio, "send"):
             raise RuntimeError(f"Radio {rid!r} ({type(radio).__name__}) does not support send()")
-        result = await radio.send(data)
+        finished = asyncio.Event()
+        pending = self._tx_pending.setdefault(rid, set())
+        pending.add(finished)
+        try:
+            result = await radio.send(data)
+        finally:
+            pending.discard(finished)
+            if not pending:
+                self._tx_pending.pop(rid, None)
+            finished.set()
         if isinstance(result, dict):
             # Do not overwrite if the radio already stamped a more specific id.
             result.setdefault("radio_id", rid)
@@ -412,6 +481,8 @@ class RFFabric:
 
         healthy = True
         for radio_id, radio in list(self._radios.items()):
+            if radio_id in self._paused:
+                continue
             check = getattr(radio, "check_radio_health", None)
             if not callable(check):
                 continue

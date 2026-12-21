@@ -87,6 +87,45 @@ For examples, see the [documentation](https://docs.openhop.dev/projects/openhop-
 - SPI interface enabled
 - Python 3.10+
 
+### RF Fabric reservations
+
+`token = await stack.fabric.reserve_radio(radio_id, pause_all=False)` fences
+mesh RX and TX and drains in-flight sends for that ID on the fabric event loop.
+Bound the wait with `asyncio.wait_for`. An explicit, selected or default send
+to a paused radio returns `None`; no fallback route is selected. Other IDs keep
+operating unless `pause_all=True`. Only one reservation may exist. After verifying
+hardware restoration, call `stack.fabric.return_radio(token, radio)` with the
+original or replacement endpoint. Keep the reservation if recovery is uncertain.
+The caller must manage exclusive physical access, credentials and deadlines.
+
+### Experimental USB and TCP modem GFSK leases
+
+Use a configured `USBLoRaRadio` or `TCPLoRaRadio` with the matching preset-3 modem
+firmware. Its owner must suspend mesh traffic and competing radio controls
+first. `await radio.open_gfsk_rx()` is receive-only. For duplex-capable
+modems, `await radio.open_gfsk_duplex()` explicitly requests TX/RX at 915 MHz.
+Check local RF rules before enabling TX. The driver uses the existing reader;
+never open a second connection to the same modem. TCP duplex requires a token.
+USB uses the configured serial handle and no TCP token. After disconnect,
+release and reacquire rather than reusing a session on a new connection.
+Native SX1262 SPI and CH341 bridges are not serial modems.
+
+```python
+session = await radio.open_gfsk_rx()
+try:
+    sample = await session.receive(0.2)  # None or (bytes, RSSI in dBm)
+finally:
+    await session.close()  # check the restored LoRa configuration
+```
+
+A duplex session also accepts `await session.transmit(packet, tag=1)` for 1–255
+opaque bytes. Increase the tag on every attempt (1–65535, no wrap). A result
+has `tag`, `status` (0 = local TX and RX rearm, **not** a remote ACK) and
+`rearm_us` (possibly `None`). Busy statuses 3/14 are not retried. Release on
+4/16, an exception or uncertain completion. Drain the 32-event RX FIFO promptly.
+RX/TX calls renew the device TTL after 10 s; inactivity for 30 s expires it.
+Core does not perform target discovery, parse firmware or retry packets.
+
 ## What is MeshCore?
 
 MeshCore enables **long-range, decentralized communication** using **multi-hop packet routing**. Devices (nodes) forward packets through neighboring nodes to reach distant ones — no central infrastructure required.

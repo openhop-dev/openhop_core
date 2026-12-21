@@ -273,6 +273,11 @@ class USBLoRaRadio(_RadioBase, FrameRfControls):
                 self._serial.close()
             return False
 
+    def _gfsk_ready(self, *, duplex: bool) -> bool:
+        # USB has no TCP token. Access to the configured local serial handle
+        # is the transport authority; the borrower never opens a port.
+        return self._connected_event.is_set() and self._rf_link_open()
+
     async def send(self, data: bytes) -> Optional[dict]:
         """Send a LoRa packet asynchronously with LBT (CAD).
 
@@ -290,6 +295,8 @@ class USBLoRaRadio(_RadioBase, FrameRfControls):
             return None
 
         async with self._tx_lock:
+            if self._gfsk_session is not None:
+                return None
             # Log taxonomy, shared with the SPI radio: [LBT] is the
             # listen-before-talk retry loop, [CAD] a single channel-activity
             # scan, [TX] the transmit path. A nominal TX logs two DEBUG lines
@@ -1102,6 +1109,8 @@ class USBLoRaRadio(_RadioBase, FrameRfControls):
 
     def _dispatch_frame(self, cmd: int, payload: bytes):
         """Route a received frame to the right handler."""
+        if self._dispatch_gfsk(cmd, payload):
+            return
 
         if cmd == CMD_RX_PACKET:
             # ── LoRa packet received ─────────────────────────

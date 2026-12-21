@@ -14,8 +14,9 @@ import logging
 import struct
 import threading
 import time
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 
+from .gfsk import ENTER, RECEIVE, ModemGfskSession
 from .protocol_constants import (
     AGC_INTERVAL_MAX_SEC,
     CMD_AGC_INTERVAL_RESP,
@@ -95,6 +96,7 @@ class FrameRfControls:
         self._rf_last_uptime: Optional[tuple[int, float]] = None
         self._rf_inflight_reply: Optional[int] = None
         self._rf_generation = 0
+        self._gfsk_session: Optional[ModemGfskSession] = None
         self._rf_restoring = False
         self._rf_reconnecting = False
         self._rf_restore_thread = None
@@ -113,6 +115,27 @@ class FrameRfControls:
         if value is None or not 0 <= value <= AGC_INTERVAL_MAX_SEC:
             return None
         return value
+
+    async def open_gfsk_rx(
+        self, *, permitted: Optional[Callable[[], bool]] = None
+    ) -> ModemGfskSession:
+        """Temporarily listen on the modem's 915 MHz preset using the existing worker."""
+        return await ModemGfskSession(self, duplex=False).open(permitted=permitted)
+
+    async def open_gfsk_duplex(
+        self, *, permitted: Optional[Callable[[], bool]] = None
+    ) -> ModemGfskSession:
+        """Explicitly request preset-3 TX/RX. No fallback to an RX-only lease."""
+        return await ModemGfskSession(self, duplex=True).open(permitted=permitted)
+
+    def _dispatch_gfsk(self, cmd: int, payload: bytes) -> bool:
+        """Consume GFSK events even outside leases; never forward them as LoRa."""
+        if cmd != RECEIVE:
+            return False
+        session = self._gfsk_session
+        if session is not None:
+            session.feed(payload)
+        return True
 
     def _rf_link_open(self) -> bool:
         if self._rf_reconnecting and self._rf_restore_thread is not threading.current_thread():
@@ -335,6 +358,7 @@ class FrameRfControls:
         timeout: float,
         cancelled: Optional[threading.Event] = None,
         generation: Optional[int] = None,
+        permitted: Optional[Callable[[], bool]] = None,
     ) -> Optional[tuple[int, bytes]]:
         async with self._command_lock:
             if generation is None:
@@ -369,6 +393,10 @@ class FrameRfControls:
                     def write():
                         nonlocal sent
                         with self._rf_write_lock:
+                            # Leased sends can lose permission while waiting on the
+                            # command lock or executor. Never call out under _response_lock.
+                            if permitted is not None and not permitted():
+                                return
                             with self._response_lock:
                                 if (
                                     generation != self._rf_generation
@@ -404,6 +432,13 @@ class FrameRfControls:
                     return None
                 with self._response_lock:
                     if generation != self._rf_generation:
+                        return None
+                    if (
+                        cmd == ENTER
+                        and expect in self._response_data
+                        and CMD_ERROR in self._response_data
+                    ):
+                        # Conflicting terminals cannot authorize another ENTER.
                         return None
                     if err_evt.is_set() and self._response_data.get(CMD_ERROR) is not None:
                         return (CMD_ERROR, self._response_data[CMD_ERROR])
@@ -442,6 +477,11 @@ class FrameRfControls:
         if not reply or reply[0] != CMD_ERROR or not reply[1]:
             return None
         return reply[1][0]
+
+    def cached_gfsk_caps(self) -> Optional[int]:
+        """Return advertised GFSK flags or None without starting a transaction."""
+        with self._response_lock:
+            return None if self._rf_caps is None else self._rf_caps & 0x30
 
     def get_rf_caps(self) -> int:
         if self._rf_caps is not None:
@@ -617,6 +657,7 @@ class FrameRfControls:
     def _rf_retire_waiters(self, preserve_pending: bool) -> None:
         with self._response_lock:
             self._rf_generation += 1
+            self._rf_caps = None
             if preserve_pending:
                 cmd = self._rf_inflight_reply
                 if (
