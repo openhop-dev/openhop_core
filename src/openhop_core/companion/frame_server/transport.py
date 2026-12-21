@@ -115,14 +115,7 @@ class _FrameTransportMixin:
             logger.warning("Write queue full (%s); dropping frame", self._write_queue.maxsize)
 
     def _write_frame(self, data: bytes) -> None:
-        """Send a command reply only to the connection that requested it.
-
-        Context follows awaited and background command work across handover.
-        Bridge pushes use _enqueue_frame directly to reach the current client.
-        """
-        reply_queue = self._reply_queue.get()
-        if reply_queue is not None and reply_queue is not self._write_queue:
-            return
+        """Alias for ``_enqueue_frame``; retained for subclass compatibility."""
         self._enqueue_frame(data)
 
     def _write_ok(self) -> None:
@@ -179,14 +172,13 @@ class _FrameTransportMixin:
         On any write/drain error the writer is closed, which causes the read
         loop in :pymethod:`_handle_client` to receive EOF → clean disconnect.
         """
-        write_queue = self._write_queue
         frames_since_drain = 0
         try:
             while True:
                 # Wait for a frame, or timeout for heartbeat ---------
                 try:
                     frame = await asyncio.wait_for(
-                        write_queue.get(),
+                        self._write_queue.get(),
                         timeout=self._heartbeat_interval,
                     )
                 except asyncio.TimeoutError:
@@ -205,7 +197,7 @@ class _FrameTransportMixin:
                 frames_since_drain += 1
 
                 # Drain when queue empties (natural batching) or every N frames
-                if write_queue.empty() or frames_since_drain >= self._DRAIN_BATCH:
+                if self._write_queue.empty() or frames_since_drain >= self._DRAIN_BATCH:
                     await writer.drain()
                     frames_since_drain = 0
         except asyncio.CancelledError:
@@ -303,8 +295,6 @@ class _FrameTransportMixin:
                 logger.warning("Frame too long: %s", frame_len)
                 return "frame_too_long"
             payload = await reader.readexactly(frame_len)
-            if reader is not self._client_reader:
-                return "replaced"
             await self._handle_cmd(payload)
             if writer_task.done():
                 if not writer_task.cancelled():
@@ -326,26 +316,20 @@ class _FrameTransportMixin:
         and the new one is accepted (eviction). An idle read timeout also
         frees the slot when no data is received for client_idle_timeout_sec.
         """
-        # Eviction awaits socket/task closure. Concurrent arrivals must not both
-        # evict the same old client and leave an intermediate connection alive.
-        async with self._client_handover_lock:
-            if self._client_writer:
-                await self._evict_existing_client()
+        if self._client_writer:
+            await self._evict_existing_client()
 
-            self._client_reader = reader
-            self._client_writer = writer
-            self._configure_socket(writer)
-            extra = max(0, self.bridge.contacts.max_contacts - DEFAULT_MAX_CONTACTS)
-            local_write_queue: asyncio.Queue = asyncio.Queue(
-                maxsize=self._WRITE_QUEUE_MAXSIZE + extra
-            )
-            self._write_queue = local_write_queue
-            self._setup_push_callbacks()
-            logger.info("Companion client connected (port=%s)", self.port)
+        self._client_reader = reader
+        self._client_writer = writer
+        self._configure_socket(writer)
+        extra = max(0, self.bridge.contacts.max_contacts - DEFAULT_MAX_CONTACTS)
+        local_write_queue: asyncio.Queue = asyncio.Queue(maxsize=self._WRITE_QUEUE_MAXSIZE + extra)
+        self._write_queue = local_write_queue
+        self._setup_push_callbacks()
+        logger.info("Companion client connected (port=%s)", self.port)
 
-            local_writer_task = asyncio.create_task(self._writer_loop(writer))
-            self._writer_task = local_writer_task
-        reply_token = self._reply_queue.set(local_write_queue)
+        local_writer_task = asyncio.create_task(self._writer_loop(writer))
+        self._writer_task = local_writer_task
         disconnect_reason: Optional[str] = None
         try:
             disconnect_reason = await self._read_client_frames(reader, local_writer_task)
@@ -357,7 +341,6 @@ class _FrameTransportMixin:
             disconnect_reason = f"other: {type(e).__name__}: {e}"
             logger.error("Client handler error: %s", e, exc_info=True)
         finally:
-            self._reply_queue.reset(reply_token)
             await self._cleanup_client(
                 writer, local_write_queue, local_writer_task, disconnect_reason
             )
@@ -386,8 +369,7 @@ class _FrameTransportMixin:
                 await writer_task
             except asyncio.CancelledError:
                 pass
-            if self._writer_task is writer_task:
-                self._writer_task = None
+            self._writer_task = None
         else:
             logger.debug(
                 "Skipping stale writer cleanup for disconnected client (port=%s)",
