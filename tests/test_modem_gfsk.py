@@ -186,7 +186,8 @@ class SerialPeer(WirePeer):
         self.reader = asyncio.StreamReader()
         self.writer = self
         self.loop.add_reader(self.master, self._read)
-        self.radio = USBLoRaRadio(port=os.ttyname(self.slave))
+        # macOS PTYs reject the IOKit ioctl required for custom baud rates.
+        self.radio = USBLoRaRadio(port=os.ttyname(self.slave), baudrate=115200)
         self.radio.set_event_loop(self.loop)
         self.task = asyncio.create_task(self.serve())
         try:
