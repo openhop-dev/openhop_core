@@ -276,6 +276,9 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
             )
         return True
 
+    def _gfsk_ready(self, *, duplex: bool) -> bool:
+        return (not duplex or bool(self.token)) and self._rf_link_open()
+
     async def send(self, data: bytes) -> Optional[dict]:
         """Send a LoRa packet asynchronously with LBT (CAD)."""
         if not self._initialized:
@@ -283,6 +286,8 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
             return None
 
         async with self._tx_lock:
+            if self._gfsk_session is not None:
+                return None
             # Log taxonomy, shared with the SPI radio: [LBT] is the
             # listen-before-talk retry loop, [CAD] a single channel-activity
             # scan, [TX] the transmit path. A nominal TX logs two DEBUG lines
@@ -947,6 +952,8 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
 
     def _dispatch_frame(self, cmd: int, payload: bytes):
         """Route a received frame."""
+        if self._dispatch_gfsk(cmd, payload):
+            return
 
         if cmd == CMD_RX_PACKET:
             if len(payload) < 6:
