@@ -1121,8 +1121,8 @@ class TestTransmissionLifecycle:
             assert not radio._tx_lock.locked()
             assert commands.index(routes[0]) < commands.index(set_rx)
 
-    @pytest.mark.parametrize("phase", ["rx_restore", "cad_cleanup", "tx_prepare"])
-    @pytest.mark.parametrize("backend", ["periphery", "gpiod", None])
+    @pytest.mark.parametrize("phase", ["rx_restore", "cad_setup", "cad_cleanup", "tx_prepare"])
+    @pytest.mark.parametrize("backend", ["periphery", "gpiod", "ch341", None])
     @pytest.mark.parametrize("busy_reads", [0, 2])
     async def test_standby_transition_uses_busy_without_fixed_pause(
         self, radio, phase, backend, busy_reads
@@ -1173,14 +1173,15 @@ class TestTransmissionLifecycle:
         ):
             if phase == "rx_restore":
                 await radio._restore_rx_mode()
-            elif phase == "cad_cleanup":
+            elif phase in ("cad_setup", "cad_cleanup"):
                 assert await radio.perform_cad(timeout=0.1) is False
             else:
                 radio.perform_cad = AsyncMock(return_value=False)
                 success, _ = await radio._prepare_radio_for_tx()
                 assert success
 
-        standby = max(i for i, event in enumerate(trace) if event == ("spi", 0x80))
+        standbys = [i for i, event in enumerate(trace) if event == ("spi", 0x80)]
+        standby = standbys[0] if phase == "cad_setup" else standbys[-1]
         if phase == "tx_prepare":
             following = trace.index(("rf", True), standby)
         else:
@@ -1195,9 +1196,11 @@ class TestTransmissionLifecycle:
         assert ("busy", False) in transition
         pauses = [event for event in transition if event[0] == "sleep"]
         expected = [] if backend == "periphery" else [("sleep", 0.01)]
-        if phase == "tx_prepare":
+        if phase == "cad_setup":
+            expected = [("sleep", 0)] if backend == "periphery" else [("sleep", 0.01)]
+        if phase == "tx_prepare" or (phase == "cad_setup" and backend == "periphery"):
             interval = 0.001 if backend == "periphery" else 0.01
-            expected += [("sleep", interval)] * busy_reads
+            expected = [("sleep", interval)] * busy_reads + expected
         assert pauses == expected
 
 
@@ -1211,6 +1214,127 @@ class TestCADAndLBT:
 
     def _arm_cad_event(self, radio, detected: bool):
         arm_cad_completion(radio, detected=detected)
+
+    @pytest.mark.parametrize("busy_pin", [None, -1])
+    async def test_cad_without_busy_pin_keeps_standby_margin(self, radio, busy_pin):
+        """Native IRQ delivery alone cannot establish chip command readiness."""
+        radio._gpio_manager._backend = "periphery"
+        radio.busy_pin = busy_pin
+        before_read = []
+        first_read = []
+        real_sleep = asyncio.sleep
+
+        async def record_sleep(delay):
+            before_read.append(delay)
+            await real_sleep(0)
+
+        def read_irq():
+            if not first_read:
+                first_read.append(list(before_read))
+            return IRQ_NONE
+
+        radio.lora.getIrqStatus.side_effect = read_irq
+        self._arm_cad_event(radio, detected=False)
+        with patch("openhop_core.hardware.sx1262_wrapper.asyncio.sleep", record_sleep):
+            assert await radio.perform_cad(timeout=0.1) is False
+        assert first_read == [[0.01]]
+
+    @pytest.mark.parametrize("calibration", [False, True])
+    async def test_cad_standby_busy_timeout_prevents_scan(self, radio, calibration):
+        """A native standby that never becomes ready must fail after five seconds."""
+        radio._gpio_manager._backend = "periphery"
+        radio.lora.busyCheck.return_value = True
+        clock = {"now": 0.0, "cleanup_at": None}
+        real_sleep = asyncio.sleep
+
+        async def advance_clock(delay):
+            clock["now"] += 1.0 if 0 < delay <= 0.001 else delay
+            await real_sleep(0)
+
+        def clear_irq(_mask):
+            if clock["cleanup_at"] is None:
+                clock["cleanup_at"] = clock["now"]
+                # The chip recovers for the existing cleanup/RX restoration.
+                radio.lora.busyCheck.return_value = False
+
+        radio.lora.clearIrqStatus.side_effect = clear_irq
+        self._arm_cad_event(radio, detected=False)
+        with (
+            patch("openhop_core.hardware.sx1262_wrapper.asyncio.sleep", advance_clock),
+            patch("openhop_core.hardware.sx1262_wrapper.time", SimpleNamespace(
+                monotonic=lambda: clock["now"], time=lambda: 1000.0 + clock["now"]
+            )),
+        ):
+            if calibration:
+                result = await radio.perform_cad(timeout=0.1, calibration=True)
+                assert result["cad_done"] is False and "BUSY" in result["error"]
+            else:
+                with pytest.raises(TimeoutError, match="BUSY"):
+                    await radio.perform_cad(timeout=0.1)
+        assert clock["cleanup_at"] == 5.0
+        radio.lora.setCad.assert_not_called()
+        radio.lora.request.assert_called_once_with(radio.lora.RX_CONTINUOUS)
+        assert not radio._tx_lock.locked()
+
+    @pytest.mark.parametrize("held_send", [False, True])
+    async def test_native_cad_preserves_queued_rx_before_buffer_reuse(self, radio, held_send):
+        """Fast standby must not outrun a queued RX IRQ or accept stale CAD_DONE."""
+        radio._gpio_manager._backend = "periphery"
+        radio.irq_pin = None
+        state = {"irq": IRQ_NONE, "queued": False}
+        order, delivered = [], []
+        radio.rx_callback = delivered.append
+        radio.lora.readRegister.return_value = (0x10,)
+        radio.lora.getIrqStatus.side_effect = lambda: state["irq"]
+
+        def clear_irq(mask):
+            order.append(("clear", mask))
+            state["irq"] &= ~mask
+
+        def standby(_mode):
+            if not state["queued"]:
+                state["queued"] = True
+                state["irq"] = IRQ_RX_DONE | IRQ_CAD_DONE
+                radio._irq_trampoline()
+
+        def read_buffer(*_args):
+            order.append(("read_rx", None))
+            return list(b"kept")
+
+        def start_cad():
+            order.append(("start_cad", None))
+            assert delivered == [b"kept"], "CAD reused the FIFO before queued RX was delivered"
+            assert not radio._cad_event.is_set(), "Stale CAD_DONE survived setup"
+            state["irq"] = IRQ_CAD_DONE | IRQ_CAD_DETECTED
+            radio._irq_trampoline()
+
+        radio.lora.setStandby.side_effect = standby
+        radio.lora.clearIrqStatus.side_effect = clear_irq
+        radio.lora.readBuffer.side_effect = read_buffer
+        radio.lora.setCad.side_effect = start_cad
+        worker = asyncio.create_task(radio._rx_irq_background_task())
+        await asyncio.sleep(0)
+        await radio._rx_lock.acquire()
+        release = asyncio.get_running_loop().call_later(0.005, radio._rx_lock.release)
+        if held_send:
+            await radio._tx_lock.acquire()
+        try:
+            assert await radio.perform_cad(timeout=0.1, respect_tx_lock=not held_send) is True
+            await asyncio.sleep(0.02)
+            assert delivered == [b"kept"]
+            assert order.index(("read_rx", None)) < order.index(("start_cad", None))
+            assert radio._tx_lock.locked() is held_send
+            if held_send:
+                radio.lora.request.assert_not_called()
+        finally:
+            release.cancel()
+            worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker
+            if radio._rx_lock.locked():
+                radio._rx_lock.release()
+            if radio._tx_lock.locked():
+                radio._tx_lock.release()
 
     @pytest.mark.parametrize("backend", ["periphery", "gpiod", "unknown", None])
     async def test_cad_baseline_pause_only_skipped_for_known_edge_backend(

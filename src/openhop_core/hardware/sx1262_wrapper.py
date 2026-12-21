@@ -2311,7 +2311,19 @@ class SX1262Radio(LoRaRadio):
 
             # Step 1: Put radio in standby mode before CAD configuration
             self.lora.setStandby(self.lora.STANDBY_RC)
-            await asyncio.sleep(self.RADIO_TIMING_DELAY)  # Give hardware time to enter standby
+            if (
+                getattr(self._gpio_manager, "_backend", None) == "periphery"
+                and self.busy_pin is not None
+                and self.busy_pin >= 0
+            ):
+                if not await self._wait_for_radio_ready(5.0):
+                    raise TimeoutError("CAD standby BUSY did not clear within 5 seconds")
+                # Preserve queued IRQ dispatch before clearing flags or reusing RX data.
+                await asyncio.sleep(0)
+                await self._drain_pending_rx_irq_before_buffer_reuse()
+            else:
+                # Polling/USB backends can cache BUSY; retain their settling margin.
+                await asyncio.sleep(self.RADIO_TIMING_DELAY)
 
             # Step 2: Clear any existing interrupt flags
             existing_irq = self.lora.getIrqStatus()
