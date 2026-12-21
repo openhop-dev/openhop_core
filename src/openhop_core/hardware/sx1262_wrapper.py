@@ -224,6 +224,7 @@ class SX1262Radio(LoRaRadio):
 
         self._tx_done_event = asyncio.Event()
         self._rx_done_event = asyncio.Event()
+        self._lbt_rx_waiter: Optional[asyncio.Future] = None
         self._cad_event = asyncio.Event()
         self._pending_rx_irq_status = 0
 
@@ -529,6 +530,9 @@ class SX1262Radio(LoRaRadio):
                 if irqStat & terminal_interrupts:
                     self._rx_activity_at = 0.0
                     self._rx_header_at = 0.0
+                    waiter = self._lbt_rx_waiter
+                    if not self._tx_buffer_busy and waiter is not None and not waiter.done():
+                        waiter.set_result(None)
 
                 # Log all interrupt types for debugging
                 if irqStat & self.lora.IRQ_RX_DONE:
@@ -1327,6 +1331,31 @@ class SX1262Radio(LoRaRadio):
             await asyncio.sleep(min(interval, remaining))
         return True
 
+    async def _wait_for_passive_rx_retry(self, deadline: float) -> None:
+        """Wake on native RX completion, then retain jitter within the retry window."""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        waiter = asyncio.get_running_loop().create_future()
+        self._lbt_rx_waiter = waiter
+        try:
+            # Register before rechecking: a terminal IRQ may have arrived since
+            # the passive check. Never consume the RX worker's shared event.
+            if self.is_receiving_packet():
+                try:
+                    await asyncio.wait_for(waiter, remaining)
+                except asyncio.TimeoutError:
+                    return
+        finally:
+            self._lbt_rx_waiter = None
+            if not waiter.done():
+                waiter.cancel()
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            # Spread simultaneous completions without extending the original
+            # jittered retry or absolute LBT deadline. CAD still follows.
+            await asyncio.sleep(random.uniform(min(0.01, remaining), remaining))
+
     async def _prepare_radio_for_tx(self) -> tuple[bool, list[int]]:
         """Prepare radio hardware for transmission. Returns (success, lbt_backoff_delays_ms)."""
         # Listen Before Talk, bounded in TIME rather than attempts: short
@@ -1342,12 +1371,14 @@ class SX1262Radio(LoRaRadio):
 
         while self.lbt_enabled:
             scanned = False
+            passive_rx = False
             try:
                 # Passive check first: a latched in-progress reception is
                 # authoritative and free — and it must be consulted BEFORE
                 # any standby(), because perform_cad() drops to standby,
                 # which aborts the very reception it is probing for.
                 if self.is_receiving_packet():
+                    passive_rx = True
                     channel_busy = True
                     latch_defers += 1
                     logger.debug("[LBT] Reception in progress - deferring TX")
@@ -1395,9 +1426,6 @@ class SX1262Radio(LoRaRadio):
             delay_ms = self.lbt_retry_interval_ms * random.uniform(0.5, 1.5)
             remaining_ms = (lbt_deadline - time.monotonic()) * 1000.0
             delay_ms = max(10.0, min(delay_ms, remaining_ms))
-            # Whole milliseconds: the list is reported and persisted as-is
-            # downstream, and sub-ms decimals are noise on a jittered wait.
-            lbt_backoff_delays.append(round(delay_ms))
             if scanned:
                 # Only a CAD scan leaves the radio in standby, so only then is
                 # there RX to re-arm before the wait. After the passive check
@@ -1406,7 +1434,20 @@ class SX1262Radio(LoRaRadio):
                 # that set the latch, with no terminal IRQ left to clear it.
                 await self._restore_rx_mode()
             logger.debug(f"[LBT] Deferring TX - retrying in {delay_ms:.0f}ms")
-            await asyncio.sleep(delay_ms / 1000.0)
+            if passive_rx and getattr(self._gpio_manager, "_backend", None) == "periphery":
+                started = time.monotonic()
+                await self._wait_for_passive_rx_retry(
+                    min(lbt_deadline, started + delay_ms / 1000.0)
+                )
+                waited_ms = (time.monotonic() - started) * 1000.0
+                logger.debug(
+                    "[LBT] Passive RX retry: waited=%.0fms limit=%.0fms", waited_ms, delay_ms
+                )
+            else:
+                await asyncio.sleep(delay_ms / 1000.0)
+                waited_ms = delay_ms
+            # Persist actual waiting when RX completion shortened the retry.
+            lbt_backoff_delays.append(round(waited_ms))
 
         # Committing to TX aborts any reception still in progress, so its
         # terminal IRQ will never arrive — clear the reception markers here,

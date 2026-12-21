@@ -246,6 +246,196 @@ async def test_lbt_does_not_touch_the_radio_while_a_reception_is_latched(radio):
     assert radio.lora.setStandby.call_count == 1
 
 
+@pytest.mark.parametrize(
+    "backend,guard_ms",
+    [("periphery", 20), ("periphery", 60), ("ch341", 20), ("gpiod", 20), (None, 20)],
+)
+@pytest.mark.parametrize(
+    "terminal_irq", [IRQ_RX_DONE, IRQ_RX_DONE | IRQ_CRC_ERR, IRQ_HEADER_ERR, IRQ_TIMEOUT]
+)
+async def test_passive_rx_completion_shortens_only_native_retry(
+    radio, backend, guard_ms, terminal_irq
+):
+    """A terminal IRQ permits an earlier jittered CAD check without losing RX data."""
+    radio._gpio_manager._backend = backend
+    radio.lbt_retry_interval_ms = 200
+    radio.lora.getRxBufferStatus.return_value = (4, 0)
+    radio.lora.readBuffer.return_value = list(b"keep")
+    radio.lora.readRegister.return_value = (radio.RX_HEADER_CRC_ON,)
+    received, terminal_at, cad_at = [], [], []
+    radio.rx_callback = received.append
+
+    def finish():
+        _inject_irq(radio, terminal_irq)
+        terminal_at.append(time.monotonic())
+
+    async def cad(**_kwargs):
+        assert terminal_at and not radio.is_receiving_packet()
+        cad_at.append(time.monotonic())
+        return False
+
+    radio.perform_cad = cad
+    _inject_irq(radio, IRQ_HEADER_VALID)
+    await radio._tx_lock.acquire()
+    started = time.monotonic()
+    timer = asyncio.get_running_loop().call_later(0.02, finish)
+    try:
+        # Nominal 200ms retry, followed by independently selected completion jitter.
+        with patch(
+            "openhop_core.hardware.sx1262_wrapper.random.uniform",
+            side_effect=[1.0, guard_ms / 1000],
+        ):
+            success, delays = await radio._prepare_radio_for_tx()
+    finally:
+        timer.cancel()
+        radio._tx_lock.release()
+
+    assert success and len(cad_at) == 1
+    assert received == ([b"keep"] if terminal_irq == IRQ_RX_DONE else [])
+    assert radio._pending_rx_irq_status == 0
+    if backend == "periphery":
+        assert cad_at[0] - started < 0.12
+        assert cad_at[0] - terminal_at[0] >= (guard_ms - 5) / 1000
+        assert len(delays) == 1 and guard_ms - 5 <= delays[0] < 120
+        assert abs(delays[0] - (cad_at[0] - started) * 1000) < 15
+    else:
+        assert cad_at[0] - started >= 0.18
+        assert delays == [200]
+
+
+async def test_passive_rx_completion_before_wait_is_not_missed(radio):
+    """An IRQ between the passive check and waiter registration must not cost a full retry."""
+    radio._gpio_manager._backend = "periphery"
+    radio.lbt_retry_interval_ms = 200
+    radio.perform_cad = AsyncMock(return_value=False)
+    radio.rx_callback = lambda _packet: None
+    _inject_irq(radio, IRQ_HEADER_VALID)
+    draws = 0
+
+    def jitter(_low, _high):
+        nonlocal draws
+        draws += 1
+        if draws == 1:
+            _inject_irq(radio, IRQ_RX_DONE)
+            return 1.0
+        return 0.02
+
+    started = time.monotonic()
+    with patch("openhop_core.hardware.sx1262_wrapper.random.uniform", side_effect=jitter):
+        success, delays = await radio._prepare_radio_for_tx()
+
+    assert success and time.monotonic() - started < 0.12
+    assert len(delays) == 1 and 15 <= delays[0] < 120
+
+
+async def test_native_retry_preserves_worker_and_new_reception(radio):
+    """The new waiter must neither steal RX delivery nor run CAD during the next packet."""
+    radio._gpio_manager._backend = "periphery"
+    radio.lbt_retry_interval_ms = 200
+    radio.lora.getRxBufferStatus.return_value = (3, 0)
+    radio.lora.readBuffer.side_effect = [list(b"one"), list(b"two")]
+    radio.lora.readRegister.return_value = (radio.RX_HEADER_CRC_ON,)
+    received, cad_at, last_terminal = [], [], []
+    first_processed = asyncio.Event()
+
+    def receive(packet):
+        received.append(packet)
+        first_processed.set()
+
+    async def finish_packets():
+        await asyncio.sleep(0.02)
+        _inject_irq(radio, IRQ_RX_DONE)
+        await first_processed.wait()
+        _inject_irq(radio, IRQ_HEADER_VALID)
+        await asyncio.sleep(0.03)
+        _inject_irq(radio, IRQ_RX_DONE)
+        last_terminal.append(time.monotonic())
+
+    async def cad(**_kwargs):
+        cad_at.append(time.monotonic())
+        return False
+
+    radio.rx_callback = receive
+    radio.perform_cad = cad
+    _inject_irq(radio, IRQ_HEADER_VALID)
+    await radio._tx_lock.acquire()
+    worker = asyncio.create_task(radio._rx_irq_background_task())
+    finisher = asyncio.create_task(finish_packets())
+    try:
+        with patch(
+            "openhop_core.hardware.sx1262_wrapper.random.uniform",
+            side_effect=[1.0, 0.02, 1.0, 0.02],
+        ):
+            success, _delays = await asyncio.wait_for(radio._prepare_radio_for_tx(), 0.4)
+        await asyncio.wait_for(finisher, 0.2)
+    finally:
+        worker.cancel()
+        finisher.cancel()
+        await asyncio.gather(worker, finisher, return_exceptions=True)
+        radio._tx_lock.release()
+
+    assert success and received == [b"one", b"two"]
+    assert len(cad_at) == 1 and cad_at[0] >= last_terminal[0]
+    assert radio._lbt_rx_waiter is None
+
+
+async def test_cancelled_native_retry_does_not_leave_rx_waiter(radio):
+    """Cancelling a send releases its waiter without consuming the worker's event."""
+    radio._gpio_manager._backend = "periphery"
+    radio.lbt_retry_interval_ms = 200
+    radio._rx_done_event.set()  # Stale worker notification cannot end a new RX wait.
+    _inject_irq(radio, IRQ_HEADER_VALID)
+    radio.perform_cad = AsyncMock(return_value=False)
+    task = asyncio.create_task(radio._prepare_radio_for_tx())
+    await asyncio.sleep(0)
+    waiter = radio._lbt_rx_waiter
+    try:
+        assert waiter is not None and not waiter.done()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert waiter.cancelled() and radio._lbt_rx_waiter is None
+    assert radio._rx_done_event.is_set() and radio.is_receiving_packet()
+    radio.lora.setStandby.assert_not_called()
+
+
+@pytest.mark.parametrize("cad_error", [False, True])
+async def test_rx_completion_does_not_shorten_cad_backoff(radio, cad_error):
+    """Busy/unknown CAD keeps its original jittered retry even when an RX IRQ follows."""
+    radio._gpio_manager._backend = "periphery"
+    radio.lbt_retry_interval_ms = 200
+    radio._restore_rx_mode = AsyncMock()
+    checks = []
+    timers = []
+
+    async def cad(**_kwargs):
+        checks.append(time.monotonic())
+        if len(checks) == 1:
+            timers.append(
+                asyncio.get_running_loop().call_later(0.02, _inject_irq, radio, IRQ_RX_DONE)
+            )
+            if cad_error:
+                raise RuntimeError("scan failed")
+            return True
+        return False
+
+    radio.perform_cad = cad
+    try:
+        with patch(
+            "openhop_core.hardware.sx1262_wrapper.random.uniform",
+            side_effect=lambda lo, hi: (lo + hi) / 2,
+        ):
+            success, delays = await radio._prepare_radio_for_tx()
+    finally:
+        for timer in timers:
+            timer.cancel()
+
+    assert success and len(checks) == 2
+    assert checks[1] - checks[0] >= 0.18
+    assert delays == [200]
+
+
 async def test_lbt_standby_only_after_channel_clear(radio):
     """The staging standby must happen only once the channel is deemed
     clear, never before the first channel check."""
@@ -302,9 +492,7 @@ async def test_lbt_clear_channel_transmits_without_waiting(radio):
         (12, 31250, 16, True, 3.304032),
     ],
 )
-async def test_lbt_cad_timeout_tracks_active_scan_settings(
-    radio, sf, bw, symbols, tcxo, expected
-):
+async def test_lbt_cad_timeout_tracks_active_scan_settings(radio, sf, bw, symbols, tcxo, expected):
     """Slow CAD needs its symbol time, TCXO startup and bounded host margin."""
     radio.spreading_factor = sf
     radio.bandwidth = bw
@@ -371,9 +559,11 @@ async def test_lbt_slow_cad_completes_or_times_out_without_stalling(radio, deliv
 @pytest.mark.parametrize(
     "terminal_irq", [IRQ_RX_DONE, IRQ_RX_DONE | IRQ_CRC_ERR, IRQ_HEADER_ERR, IRQ_TIMEOUT]
 )
-async def test_lbt_deadline_allows_current_valid_header_to_end(radio, terminal_irq):
+@pytest.mark.parametrize("backend", ["periphery", "ch341"])
+async def test_lbt_deadline_allows_current_valid_header_to_end(radio, terminal_irq, backend):
     """Do not abort a valid-header reception when the ordinary LBT budget ends."""
     radio.lbt_max_wait_seconds = 0.04
+    radio._gpio_manager._backend = backend
     radio._max_reception_seconds = lambda: 0.4
     radio.perform_cad = AsyncMock(return_value=True)
     radio.lora.getRxBufferStatus.return_value = (4, 0)
@@ -404,9 +594,11 @@ async def test_lbt_deadline_allows_current_valid_header_to_end(radio, terminal_i
     assert received == ([b"test"] if terminal_irq == IRQ_RX_DONE else [])
 
 
-async def test_lbt_stuck_valid_header_still_reaches_tx(radio):
+@pytest.mark.parametrize("backend", ["periphery", "ch341"])
+async def test_lbt_stuck_valid_header_still_reaches_tx(radio, backend):
     """A lost RX terminal interrupt gets one finite airtime allowance."""
     radio.lbt_max_wait_seconds = 0.04
+    radio._gpio_manager._backend = backend
     radio._max_reception_seconds = lambda: 0.12
     radio.perform_cad = AsyncMock(return_value=True)
     radio._wait_for_transmission_complete = AsyncMock(return_value=True)
@@ -420,9 +612,11 @@ async def test_lbt_stuck_valid_header_still_reaches_tx(radio):
     radio.lora.setTx.assert_called_once()
 
 
-async def test_lbt_new_header_cannot_renew_completion_grace(radio):
+@pytest.mark.parametrize("backend", ["periphery", "ch341"])
+async def test_lbt_new_header_cannot_renew_completion_grace(radio, backend):
     """Back-to-back traffic cannot turn a one-packet grace into endless RX."""
     radio.lbt_max_wait_seconds = 0.04
+    radio._gpio_manager._backend = backend
     radio._max_reception_seconds = lambda: 0.4
     radio.perform_cad = AsyncMock(return_value=True)
     changed = asyncio.Event()
