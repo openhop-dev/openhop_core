@@ -1920,6 +1920,65 @@ def test_max_frame_size_is_176():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text_len,path_len,path,sf,bw,cr,preamble,want_ms",
+    [
+        (145, -1, b"", 8, 62500, 8, 32, 25940),
+        (5, -1, b"", 8, 62500, 8, 32, 7060),
+        (17, 0x42, b"\x08\x28\xcc\x30", 8, 62500, 8, 32, 10988),
+        (17, 0x82, b"\x01\x02\x03\x04\x05\x06", 8, 62500, 8, 32, 10988),
+        (17, 0x42, b"\x08\x28\xcc\x30", 8, 62500, 8, 8, 9224),
+        (17, 0x42, b"\x08\x28\xcc\x30", 9, 125000, 5, 16, 7010),
+        (145, -1, b"", 12, 125000, 8, 16, 157908),
+        (5, -1, b"", 7, 500000, 5, 8, 740),
+    ],
+)
+async def test_cmd_send_txt_msg_reports_unclamped_meshcore_timeout(
+    text_len, path_len, path, sf, bw, cr, preamble, want_ms
+):
+    """Real DM sends expose airtime/relay estimates in the app's SENT frame.
+
+    Literal expectations use firmware's pre-route payload+6 byte count and
+    integer airtime: e.g. the UK long flood is 500 + 16 * 1590 = 25940ms.
+    """
+    sent = []
+
+    async def injector(packet, **kwargs):
+        sent.append(packet)
+        # A route reply or retune can arrive while the send is awaited. The
+        # timeout must still describe the packet/settings that were sent.
+        bridge.contacts.get_by_key(peer).out_path_len = 0
+        bridge.prefs.spreading_factor = 7
+        bridge.prefs.bandwidth_hz = 500000
+        bridge._radio_config["preamble_length"] = 8
+        return True
+
+    bridge = CompanionBridge(
+        LocalIdentity(),
+        injector,
+        radio_config={
+            "spreading_factor": sf,
+            "bandwidth": bw,
+            "coding_rate": cr,
+            "preamble_length": preamble,
+        },
+    )
+    peer = LocalIdentity().get_public_key()
+    bridge.contacts.add(Contact(public_key=peer, name="Peer", out_path_len=path_len, out_path=path))
+    server = CompanionFrameServer(bridge, "hash", port=0)
+    frames = []
+    server._write_frame = frames.append
+    await server._cmd_send_txt_msg(
+        bytes([0, 0]) + struct.pack("<I", 1700000000) + peer[:6] + b"x" * text_len
+    )
+
+    assert len(sent) == 1
+    assert len(frames) == 1
+    assert frames[0][:2] == bytes([RESP_CODE_SENT, int(path_len < 0)])
+    assert struct.unpack("<I", frames[0][6:10])[0] == want_ms
+
+
+@pytest.mark.asyncio
 async def test_cmd_send_txt_msg_threads_host_timestamp():
     """Plain DM: the host-supplied msg_timestamp (data[2:6]) is passed through verbatim so
     retries share a stable timestamp (mirrors firmware sendMessage)."""
