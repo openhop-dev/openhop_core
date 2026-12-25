@@ -1157,8 +1157,10 @@ class KissModemWrapper(LoRaRadio):
                 )
                 break
 
+            # Cap the exponent: attempts is unbounded by default, and 2 ** 1024 no
+            # longer converts to float, which would end the worker mid-outage.
             delay = min(
-                self._reconnect_base_delay_s * (2 ** max(0, attempts - 1)),
+                self._reconnect_base_delay_s * (2 ** min(attempts - 1, 64)),
                 self._reconnect_max_delay_s,
             )
             jitter = random.uniform(0.0, min(0.25, delay * 0.2))
