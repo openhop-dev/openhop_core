@@ -1700,9 +1700,10 @@ class SX126x(BaseLoRa):
         self.writeRegister(self.REG_EVENT_MASK, (value,), 1)
 
     def _fixInvertedIq(self, invertIq: bool):
+        # Semtech section 15.4: bit 2 is 1 for standard IQ, 0 for inverted IQ.
         buf = self.readRegister(self.REG_IQ_POLARITY_SETUP, 1)
         value = buf[0] & 0xFB
-        if invertIq:
+        if not invertIq:
             value = buf[0] | 0x04
         self.writeRegister(self.REG_IQ_POLARITY_SETUP, (value,), 1)
 
