@@ -48,7 +48,9 @@ from .constants import (
 from .models import Contact, QueuedMessage, SentMessageEvent, SentResult
 from .timing import (
     DEFAULT_MAX_ATTEMPTS,
+    calc_direct_timeout_ms,
     calc_direct_timeout_ms_for_hops,
+    calc_flood_timeout_ms,
     estimate_airtime_ms,
     response_timeout_ms,
 )
@@ -424,7 +426,8 @@ class _SendOpsMixin:
         if not proxy:
             return SentResult(success=False)
         try:
-            is_flood = proxy.out_path_len < 0
+            out_path_len = proxy.out_path_len
+            is_flood = out_path_len < 0
             msg_type = "flood" if is_flood else "direct"
             if timestamp is None:
                 timestamp = PacketBuilder._get_timestamp()
@@ -448,6 +451,25 @@ class _SendOpsMixin:
             # CLI_DATA reply.
             reported_ack = 0 if is_cli else ack_crc
             effective_wait_ack = wait_for_ack and not is_cli
+            timeout_ms = DEFAULT_RESPONSE_TIMEOUT_MS
+            if not wait_for_ack and not is_cli:
+                # Firmware sizes sendMessage's hint before attaching its route:
+                # getRawLength counts payload + 2 header + 4 transport bytes.
+                # Snapshot before callbacks/TX can update the saved route/prefs.
+                airtime_ms = int(
+                    estimate_airtime_ms(
+                        pkt.payload_len + 6,
+                        int(self.prefs.spreading_factor),
+                        int(self.prefs.bandwidth_hz),
+                        int(self.prefs.coding_rate),
+                        int(self._radio_config.get("preamble_length", 8)),
+                    )
+                )
+                timeout_ms = (
+                    calc_flood_timeout_ms(airtime_ms)
+                    if is_flood
+                    else calc_direct_timeout_ms(airtime_ms, out_path_len)
+                )
             if not is_cli:
                 # Ahead of the send time, so a subscriber cannot add to the trip time.
                 await self._fire_callbacks(
@@ -484,7 +506,7 @@ class _SendOpsMixin:
                 success=success,
                 is_flood=is_flood,
                 expected_ack=reported_ack,
-                timeout_ms=DEFAULT_RESPONSE_TIMEOUT_MS,
+                timeout_ms=timeout_ms,
                 packet_hash=packet_hash,
             )
         except Exception as e:
