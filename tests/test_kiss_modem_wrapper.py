@@ -2221,6 +2221,29 @@ class TestSerialRecovery:
         assert modem._close_serial_connection.call_count == 0
         sleep_mock.assert_not_called()
 
+    def test_reconnect_backoff_survives_a_very_long_outage(self):
+        """Attempt 1025 used to overflow the backoff and end the reconnect worker."""
+        modem = KissModemWrapper(port="/dev/null", auto_configure=False)
+        failed_attempts = 1100
+        modem._open_serial_and_start_threads = MagicMock(
+            side_effect=[False] * failed_attempts + [True]
+        )
+        modem._run_post_connect_handshake = MagicMock(return_value=True)
+        modem._alternate_port_paths = MagicMock(return_value=[])
+        modem._stop_io_threads = MagicMock()
+        modem.stop_event = MagicMock()
+        modem.stop_event.is_set.return_value = False
+        modem.stop_event.wait.return_value = False
+
+        with patch("openhop_core.hardware.kiss_modem_wrapper.random.uniform", return_value=0.0):
+            modem._reconnect_loop()
+
+        assert modem.is_connected is True
+        delays = [call.args[0] for call in modem.stop_event.wait.call_args_list]
+        assert len(delays) == failed_attempts
+        assert delays[:5] == [1.0, 2.0, 4.0, 8.0, 15.0]
+        assert set(delays[4:]) == {15.0}
+
     def test_connect_persistent_configure_failures_still_fail(self):
         modem = KissModemWrapper(
             port="/dev/null",
