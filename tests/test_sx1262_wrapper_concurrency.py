@@ -2180,7 +2180,18 @@ class TestEventOrdering:
         self, radio, mock_lora
     ):
         received = []
-        radio.set_rx_callback(received.append)
+        observed_metrics = []
+        radio.last_rssi, radio.last_snr, radio.last_signal_rssi = -120, -8.0, -122
+        mock_lora.getSignalMetrics.return_value = (-85.5, 7.25, -87.5)
+
+        def receive(packet):
+            received.append(packet)
+            observed_metrics.append(
+                (radio.get_last_rssi(), radio.get_last_snr(), radio.get_last_signal_rssi())
+            )
+
+        # Leave the RX worker unscheduled so send() must drain the packet.
+        radio.rx_callback = receive
 
         # Simulate a fully received packet whose IRQ handler has run,
         # but whose background RX task has not consumed it yet.
@@ -2194,6 +2205,8 @@ class TestEventOrdering:
         await radio.send(b"outbound")
 
         assert received == [b"test"]
+        assert observed_metrics == [(-85, 7.25, -87)]
+        mock_lora.getSignalMetrics.assert_called_once_with()
 
         read_idx = next(
             i
@@ -2205,7 +2218,8 @@ class TestEventOrdering:
             for i, c in enumerate(mock_lora.mock_calls)
             if c == call.writeBuffer(0x00, list(b"outbound"), len(b"outbound"))
         )
-        assert read_idx < write_idx
+        metrics_idx = mock_lora.mock_calls.index(call.getSignalMetrics())
+        assert metrics_idx < read_idx < write_idx
 
     async def test_rx_done_while_tx_lock_held_is_latched_and_drained_before_tx_reuse(
         self, radio, mock_lora
@@ -2340,7 +2354,28 @@ class TestEventOrdering:
 
         assert radio.crc_error_count == start_crc_errors + 1
         mock_lora.readBuffer.assert_not_called()
+        mock_lora.getSignalMetrics.assert_not_called()
         assert received == []
+
+    async def test_consecutive_pending_drains_deliver_each_packets_metrics(
+        self, radio, mock_lora
+    ):
+        received = []
+        radio.rx_callback = lambda packet: received.append(
+            (packet, radio.get_last_rssi(), radio.get_last_snr(), radio.get_last_signal_rssi())
+        )
+        mock_lora.getSignalMetrics.side_effect = [(-85.5, 7.25, -87.5), (-96.5, -1.75, -97.5)]
+        for payload in (b"first", b"next"):
+            radio._pending_rx_irq_status = IRQ_RX_DONE
+            mock_lora.getRxBufferStatus.return_value = (len(payload), 0x80)
+            mock_lora.readBuffer.return_value = list(payload)
+            await radio._drain_pending_rx_irq_before_buffer_reuse()
+
+        assert received == [(b"first", -85, 7.25, -87), (b"next", -96, -1.75, -97)]
+        assert mock_lora.getSignalMetrics.call_count == 2
+        await radio._drain_pending_rx_irq_before_buffer_reuse()
+        assert mock_lora.getSignalMetrics.call_count == 2
+        assert len(received) == 2
 
     async def test_stale_cad_detected_not_inherited_by_next_cad(self, radio):
         """

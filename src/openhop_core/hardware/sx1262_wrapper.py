@@ -646,6 +646,10 @@ class SX1262Radio(LoRaRadio):
                 elif pending_irq & self.lora.IRQ_RX_DONE:
                     payloadLengthRx, rxStartBufferPointer = self.lora.getRxBufferStatus()
                     if payloadLengthRx > 0:
+                        packet_rssi_dbm, snr_db, signal_rssi_dbm = self.lora.getSignalMetrics()
+                        self.last_rssi = int(packet_rssi_dbm)
+                        self.last_snr = snr_db
+                        self.last_signal_rssi = int(signal_rssi_dbm)
                         buffer = self.lora.readBuffer(rxStartBufferPointer, payloadLengthRx)
                         callback_packet_data = bytes(buffer)
                         _trace(
