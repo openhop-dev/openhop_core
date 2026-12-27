@@ -61,9 +61,13 @@ class SX1262Radio(LoRaRadio):
     RADIO_TIMING_DELAY = 0.01  # 10ms delay for standard radio operations
     FRONTEND_SETTLE_DELAY_S = 0.100
 
-    # SX1262 receiver-sensitivity workaround used by other SX126x implementations:
-    # set bit 0 at register 0x08B5 while preserving all other bits.
+    # Undocumented SX1262 registers that stop the AGC lockup after a strong
+    # nearby signal; the driver patches one of them, or neither.
+    # 0x08B5: set bit 0, preserving all other bits (MeshCore's default).
     REG_RX_SENSITIVITY = 0x08B5
+    # 0x08A3: keep only bit 0, as ST's LoRa driver does for the STM32WL (same radio).
+    REG_AGC_CFG = 0x08A3
+    AGC_CFG_MASK = 0x01
     # Received LoRa header info; bit 4 is set when the explicit header said the
     # payload carries a CRC (RadioLib RADIOLIB_SX126X_REG_FREQ_ERROR_RX_CRC).
     REG_RX_HEADER_CRC = 0x076B
@@ -103,6 +107,7 @@ class SX1262Radio(LoRaRadio):
         lbt_enabled: bool = True,
         spi_transport=None,
         gpio_manager=None,
+        register_patch: Optional[int] = REG_RX_SENSITIVITY,
     ):
         """
         Initialize SX1262 radio
@@ -136,7 +141,15 @@ class SX1262Radio(LoRaRadio):
             radio_timing_delay: Delay used for radio state transitions (default: 10ms)
             spi_transport: Optional per-instance SPI transport (e.g. CH341SPITransport)
             gpio_manager: Optional per-instance GPIO manager (e.g. CH341GPIOManager)
+            register_patch: Register patched against the RX AGC lockup: 0x08B5
+                (default), 0x08A3, or None to leave both at the chip's defaults
         """
+        if register_patch not in (None, self.REG_RX_SENSITIVITY, self.REG_AGC_CFG):
+            raise ValueError(
+                f"Unsupported SX1262 register_patch {register_patch!r}: "
+                "use 0x08B5, 0x08A3 or None"
+            )
+        self.register_patch = register_patch
         self._owns_gpio_manager = False
         self._spi_transport = spi_transport
         self._external_gpio_manager = gpio_manager
@@ -423,18 +436,30 @@ class SX1262Radio(LoRaRadio):
         return True
 
     def _apply_rx_sensitivity_fix(self) -> None:
-        """Apply SX1262 RX sensitivity workaround (register 0x08B5 bit 0)."""
-        reg_value = self.lora.readRegister(self.REG_RX_SENSITIVITY, 1)
+        """Apply the selected SX1262 RX register patch (0x08B5, 0x08A3 or none).
+
+        The registers survive standby, TX and RX, but reset and sleep restore
+        their defaults, so this must run again after either.
+        """
+        register = self.register_patch
+        if register is None:
+            logger.info("SX1262 RX register patch disabled")
+            return
+
+        reg_value = self.lora.readRegister(register, 1)
         if not reg_value:
-            logger.warning("Failed to read RX sensitivity register 0x%04X", self.REG_RX_SENSITIVITY)
+            logger.warning("Failed to read RX patch register 0x%04X", register)
             return
 
         current_value = int(reg_value[0])
-        updated_value = current_value | self.REG_RX_SENSITIVITY_BIT0
-        self.lora.writeRegister(self.REG_RX_SENSITIVITY, (updated_value,), 1)
-        logger.debug(
-            "Applied SX1262 RX sensitivity fix at 0x%04X: 0x%02X -> 0x%02X",
-            self.REG_RX_SENSITIVITY,
+        if register == self.REG_AGC_CFG:
+            updated_value = current_value & self.AGC_CFG_MASK
+        else:
+            updated_value = current_value | self.REG_RX_SENSITIVITY_BIT0
+        self.lora.writeRegister(register, (updated_value,), 1)
+        logger.info(
+            "Applied SX1262 RX register patch at 0x%04X: 0x%02X -> 0x%02X",
+            register,
             current_value,
             updated_value,
         )
