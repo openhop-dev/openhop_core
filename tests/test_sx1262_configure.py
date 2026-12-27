@@ -486,3 +486,47 @@ async def test_a_half_applied_retune_is_retried_on_the_next_reboot(radio):
 
     assert radio.frequency == 868000000
     assert _retuned_to(radio) == [868000000, 868000000]
+
+
+@pytest.mark.parametrize(
+    "kwargs, register, before, after",
+    [
+        ({}, 0x08B5, 0x04, 0x05),
+        ({"register_patch": 0x08B5}, 0x08B5, 0x04, 0x05),
+        ({"register_patch": 0x08A3}, 0x08A3, 0x20, 0x00),
+        ({"register_patch": 0x08A3}, 0x08A3, 0x21, 0x01),
+    ],
+)
+def test_begin_applies_only_the_selected_register_patch(kwargs, register, before, after):
+    lora = _begin_with_register_value(before, **kwargs)
+
+    lora.readRegister.assert_called_once_with(register, 1)
+    lora.writeRegister.assert_called_once_with(register, (after,), 1)
+
+
+def test_begin_without_a_register_patch_touches_neither_register():
+    lora = _begin_with_register_value(0x20, register_patch=None)
+
+    lora.readRegister.assert_not_called()
+    lora.writeRegister.assert_not_called()
+
+
+def _begin_with_register_value(value: int, **kwargs):
+    radio = _build_radio(**kwargs)
+    lora = radio.lora
+    lora.readRegister.return_value = (value,)
+    radio._initialized = False
+    with (
+        patch("openhop_core.hardware.sx1262_wrapper.SX126x", return_value=lora),
+        patch.object(radio, "_bind_instance_spi_transport"),
+    ):
+        assert radio.begin() is True
+    return lora
+
+
+@pytest.mark.parametrize(
+    "value", [0, 1, 0x08A4, "0x8A3", float(0x08A3), float(0x08B5), False, True]
+)
+def test_unknown_register_patch_is_rejected(value):
+    with pytest.raises(ValueError, match="register_patch"):
+        _build_radio(register_patch=value)
