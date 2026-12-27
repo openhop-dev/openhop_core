@@ -49,3 +49,29 @@ def test_stuck_high_recovers_with_second_callback():
     assert len(callbacks) == 2, (
         f"Expected 2 callbacks (initial edge + recovery), got {len(callbacks)}."
     )
+
+
+def test_idle_edge_worker_stops_before_cleanup_returns():
+    gm = _make_polling_manager()
+    gm._edge_threads = {}
+    gm._edge_stop_events = {}
+    gm._led_threads = {}
+    gm._led_stop_events = {}
+    entered = threading.Event()
+    interrupt = threading.Event()
+
+    def poll(timeout):
+        entered.set()
+        return interrupt.wait(timeout)
+
+    gm._pins[26] = MagicMock()
+    gm._pins[26].poll.side_effect = poll
+    gm._start_edge_detection(26)
+    worker = gm._edge_threads[26]
+    try:
+        assert entered.wait(2)
+        gm.cleanup_all()
+        assert not worker.is_alive()
+    finally:
+        interrupt.set()
+        worker.join(timeout=2)
