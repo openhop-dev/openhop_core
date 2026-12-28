@@ -355,7 +355,7 @@ DEFAULT_PUBLIC_CHANNEL_SECRET = base64.b64decode(PUBLIC_GROUP_PSK)
 # ERR_CODE_UNSUPPORTED_CMD from its existing "txt_type != TXT_TYPE_PLAIN" branch
 # and never reaches RF. FIRMWARE_VER_CODE deliberately does not move for these:
 # it states MeshCore companion-protocol compatibility, which is unchanged.
-# Clients must negotiate with OPENHOP_CHANNEL_SCOPE_PROBE before using them.
+# Clients must negotiate the matching capability probe before using them.
 # Wire layouts: docs/openhop-frame-extensions.md
 # ===========================================================================
 
@@ -363,6 +363,9 @@ DEFAULT_PUBLIC_CHANNEL_SECRET = base64.b64decode(PUBLIC_GROUP_PSK)
 OPENHOP_CHANNEL_TXT_SCOPED = 0x80
 # txt_type subtype: capability probe for the extensions above.
 OPENHOP_CHANNEL_SCOPE_PROBE = 0x81
+# Independent opt-in contract for channel sends with a packet-hash receipt.
+OPENHOP_CHANNEL_HASH_PROBE = 0x82
+OPENHOP_CHANNEL_TXT_WITH_HASH = 0x83
 # Response code for a capability-probe reply. Clear of both the firmware
 # RESP_CODE_* range (0..29) and the PUSH_CODE_* range (0x80..0x90).
 RESP_CODE_OPENHOP_EXTENSION = 0xF0
@@ -370,6 +373,9 @@ RESP_CODE_OPENHOP_EXTENSION = 0xF0
 # change to the byte layouts; a client must see this exact value before
 # sending OPENHOP_CHANNEL_TXT_SCOPED.
 OPENHOP_EXTENSION_MARKER = b"OHREG2"
+# Does not revise OHREG2: hash receipts have their own capability marker.
+OPENHOP_CHANNEL_HASH_MARKER = b"OHCH01"
+OPENHOP_CHANNEL_HASH_SIZE = 32
 # Reserved bytes that pad a probe out to command 3's minimum parse length, so a
 # server without these extensions still reads it as a well-formed command 3.
 OPENHOP_SCOPE_PROBE_RESERVED_LEN = 5

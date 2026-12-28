@@ -21,8 +21,12 @@ from ..constants import (
     MAX_FRAME_SIZE,
     MAX_GROUP_DATA_LENGTH,
     MAX_PATH_SIZE,
+    OPENHOP_CHANNEL_HASH_MARKER,
+    OPENHOP_CHANNEL_HASH_PROBE,
+    OPENHOP_CHANNEL_HASH_SIZE,
     OPENHOP_CHANNEL_SCOPE_PROBE,
     OPENHOP_CHANNEL_TXT_SCOPED,
+    OPENHOP_CHANNEL_TXT_WITH_HASH,
     OPENHOP_EXTENSION_MARKER,
     OPENHOP_SCOPE_PROBE_RESERVED_LEN,
     OPENHOP_SCOPED_SEND_HEADER_LEN,
@@ -141,7 +145,7 @@ class _MessagingCommandsMixin:
         """Dispatch CMD_SEND_CHANNEL_TXT_MSG (3) on its txt_type byte.
 
         ``TXT_TYPE_PLAIN`` is the firmware command and is handled byte-for-byte
-        as before. Two high-bit subtypes are OpenHop extensions (see
+        as before. High-bit subtypes are opt-in OpenHop extensions (see
         ``docs/openhop-frame-extensions.md``); every other value keeps
         firmware's ERR_CODE_UNSUPPORTED_CMD, which is also what a firmware
         companion answers to the extension subtypes themselves.
@@ -155,6 +159,12 @@ class _MessagingCommandsMixin:
         txt_type = data[0]
         if txt_type == OPENHOP_CHANNEL_SCOPE_PROBE:
             self._openhop_channel_scope_probe(data)
+            return
+        if txt_type == OPENHOP_CHANNEL_HASH_PROBE:
+            self._openhop_channel_hash_probe(data)
+            return
+        if txt_type == OPENHOP_CHANNEL_TXT_WITH_HASH:
+            await self._openhop_send_channel_txt_with_hash(data)
             return
         if txt_type == OPENHOP_CHANNEL_TXT_SCOPED:
             await self._openhop_send_channel_txt_scoped(data)
@@ -176,6 +186,57 @@ class _MessagingCommandsMixin:
     # -- OpenHop extensions to command 3 -------------------------------------
     # Not MeshCore protocol. Kept on command 3 so that a server without them
     # rejects the unknown txt_type from its existing branch, without RF.
+
+    def _openhop_channel_hash_probe(self, data: bytes) -> None:
+        """Read-only hash-receipt capability, bound to this companion identity."""
+        if len(data) != 1 + OPENHOP_SCOPE_PROBE_RESERVED_LEN or any(data[1:]):
+            self._write_err(ERR_CODE_ILLEGAL_ARG)
+            return
+        public_key = self.bridge.get_public_key()
+        if not isinstance(public_key, bytes) or len(public_key) != PUB_KEY_SIZE:
+            self._write_err(ERR_CODE_BAD_STATE)
+            return
+        self._write_frame(
+            bytes([RESP_CODE_OPENHOP_EXTENSION]) + OPENHOP_CHANNEL_HASH_MARKER + public_key
+        )
+
+    async def _openhop_send_channel_txt_with_hash(self, data: bytes) -> None:
+        """Send once through the ordinary path and return that send's hash."""
+        raw_text = data[6:].rstrip(b"\x00")
+        if len(data) + 1 > MAX_FRAME_SIZE or not raw_text or b"\x00" in raw_text:
+            self._write_err(ERR_CODE_ILLEGAL_ARG)
+            return
+        try:
+            text = raw_text.decode("utf-8")
+        except UnicodeDecodeError:
+            self._write_err(ERR_CODE_ILLEGAL_ARG)
+            return
+        channel_idx = data[1]
+        timestamp = struct.unpack("<I", data[2:6])[0]
+        if self.bridge.get_channel(channel_idx) is None:
+            self._write_err(ERR_CODE_NOT_FOUND)
+            return
+        result = await self.bridge.send_channel_message(channel_idx, text, timestamp=timestamp)
+        if not result:
+            self._write_err(ERR_CODE_NOT_FOUND)
+            return
+        packet_hash = getattr(result, "packet_hash", None)
+        if (
+            not isinstance(packet_hash, (bytes, bytearray))
+            or len(packet_hash) != OPENHOP_CHANNEL_HASH_SIZE
+        ):
+            # A legacy bridge may return only bool. It may already have sent:
+            # acknowledge success without inventing a hash or encouraging retry.
+            logger.warning("Channel send succeeded without a packet-hash receipt")
+            self._write_ok()
+            return
+        self._write_frame(
+            bytes([RESP_CODE_OPENHOP_EXTENSION])
+            + OPENHOP_CHANNEL_HASH_MARKER
+            + bytes([channel_idx])
+            + struct.pack("<I", timestamp)
+            + bytes(packet_hash)
+        )
 
     def _openhop_channel_scope_probe(self, data: bytes) -> None:
         """Answer the capability probe: [0xF0][OHREG2][32-byte public key].

@@ -71,6 +71,75 @@ unrecognised marker as "no extensions", never as "close enough".
 > case-sensitive" below — so the contract was re-versioned rather than
 > redefined in place.
 
+## Optional channel packet-hash receipt
+
+This is an independent, opt-in contract with marker **`OHCH01`**. It does not
+change the `OHREG2` scope probe, normal channel sends, or their replies. A client
+must probe again for each connection and verify the returned full companion
+public key against the identity it is connected to.
+
+Read-only capability probe (7-byte request payload):
+
+| Offset | Size | Value |
+| --- | ---: | --- |
+| 0 | 1 | command `0x03` |
+| 1 | 1 | `OPENHOP_CHANNEL_HASH_PROBE` = `0x82` |
+| 2 | 5 | reserved, all zero |
+
+The probe returns `[0xF0][OHCH01][companion public key:32]` (39 bytes), or the
+usual error frame. Older servers reject the high-bit subtype before sending
+anything over RF. A short probe follows command 3's existing unsupported-command
+mapping; a long probe or dirty reserved bytes returns `ERR_CODE_ILLEGAL_ARG`.
+Unknown markers and rejected probes mean no support: use normal channel sends,
+without a repeat count, rather than guessing from a version number.
+
+Opt-in send (8–176-byte request payload):
+
+| Offset | Size | Value |
+| --- | ---: | --- |
+| 0 | 1 | command `0x03` |
+| 1 | 1 | `OPENHOP_CHANNEL_TXT_WITH_HASH` = `0x83` |
+| 2 | 1 | channel index |
+| 3 | 4 | message timestamp, little-endian uint32 |
+| 7 | 1–169 | message text, UTF-8 |
+
+The send uses the ordinary channel builder, scope, text truncation and transport
+exactly once. Only the app↔device response changes. Empty text, embedded NULs,
+invalid UTF-8 and an oversized payload are rejected before sending. Trailing
+NULs are stripped, like normal command 3. The existing RF message-size limits
+still apply, so 169 frame bytes is not a guarantee that the whole text fits on
+air. As with the scoped extension, the TCP transport closes on an oversized
+frame before the handler's own size check can run.
+
+Successful response (44 bytes, **instead of** an OK frame):
+
+| Offset | Size | Value |
+| --- | ---: | --- |
+| 0 | 1 | `RESP_CODE_OPENHOP_EXTENSION` = `0xF0` |
+| 1 | 6 | ASCII `OHCH01` |
+| 7 | 1 | channel index from the request |
+| 8 | 4 | message timestamp from the request, little-endian uint32 |
+| 12 | 32 | full packet hash returned by this send |
+
+`0xF0` is a synchronous extension response, not an unsolicited push. No second
+OK frame follows it. A missing channel or failed send retains command 3's
+`ERR_CODE_NOT_FOUND` mapping. A legacy bridge that reports success as a boolean,
+or cannot provide a valid 32-byte hash, returns **one OK frame** instead. This
+means **sent, hash unavailable**, not a failed send: clients must never resend
+automatically in an attempt to obtain the receipt. A disconnect or timeout after
+requesting a send also leaves its outcome unknown; it must not trigger a silent
+fallback to the normal command.
+
+The receipt contains the existing packet fingerprint, not an ACK, sender
+authentication or proof that another node received the message. For group text,
+it is SHA-256 over `payload type || payload` and excludes the mutable route,
+transport codes and path. Matching it against full raw `0x88` receive frames
+therefore identifies copies even after relays append different paths. Clients
+must reject malformed raw packets, exclude synthetic co-hosted local echoes,
+and distinguish an unavailable or interrupted capture from zero repeats. Raw
+frames over the companion frame limit and frames shed under queue pressure may
+be omitted, so this is a count of observed copies, not a mesh-wide total.
+
 ## Scoped channel text send
 
 Sends one channel text message under a caller-supplied transport key, whatever

@@ -32,8 +32,11 @@ from openhop_core.companion.constants import (
     MAX_PATH_SIZE,
     MAX_PAYLOAD_SIZE,
     MAX_SIGN_DATA_SIZE,
+    OPENHOP_CHANNEL_HASH_MARKER,
+    OPENHOP_CHANNEL_HASH_PROBE,
     OPENHOP_CHANNEL_SCOPE_PROBE,
     OPENHOP_CHANNEL_TXT_SCOPED,
+    OPENHOP_CHANNEL_TXT_WITH_HASH,
     OPENHOP_EXTENSION_MARKER,
     OPENHOP_SCOPE_PROBE_RESERVED_LEN,
     OPENHOP_SCOPED_SEND_HEADER_LEN,
@@ -4145,7 +4148,7 @@ async def test_plain_channel_txt_send_is_unchanged_by_extensions():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("subtype", [0x04, 0x7F, 0x82, 0xFF])
+@pytest.mark.parametrize("subtype", [0x04, 0x7F, 0x84, 0xFF])
 async def test_unknown_channel_txt_subtype_is_unsupported_without_rf(subtype):
     server, frames, bridge = _ext_server()
 
@@ -4200,6 +4203,142 @@ async def test_openhop_probe_returns_exactly_32_public_key_bytes_from_real_bridg
     assert frames[0][1:7] == OPENHOP_EXTENSION_MARKER
     assert frames[0][7:] == bridge.get_public_key()
     assert len(frames[0]) == 1 + 6 + PUB_KEY_SIZE
+
+
+def _hash_send_payload(channel_idx=1, timestamp=1234, text=b"hello"):
+    return bytes([OPENHOP_CHANNEL_TXT_WITH_HASH, channel_idx]) + struct.pack("<I", timestamp) + text
+
+
+@pytest.mark.asyncio
+async def test_openhop_channel_hash_probe_is_read_only_and_identity_bound():
+    server, frames, bridge = _ext_server()
+
+    await server._handle_cmd(
+        bytes([CMD_SEND_CHANNEL_TXT_MSG, OPENHOP_CHANNEL_HASH_PROBE]) + bytes(5)
+    )
+
+    assert frames == [
+        bytes([RESP_CODE_OPENHOP_EXTENSION]) + OPENHOP_CHANNEL_HASH_MARKER + _EXT_PUBKEY
+    ]
+    assert len(frames[0]) == 39
+    bridge.send_channel_message.assert_not_awaited()
+    bridge.get_channel.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reserved", [bytes(4), bytes(6), b"\x00\x01\x00\x00\x00"])
+async def test_openhop_channel_hash_probe_rejects_malformed_without_send(reserved):
+    server, frames, bridge = _ext_server()
+
+    await server._cmd_send_channel_txt_msg(bytes([OPENHOP_CHANNEL_HASH_PROBE]) + reserved)
+
+    expected = ERR_CODE_UNSUPPORTED_CMD if len(reserved) < 5 else ERR_CODE_ILLEGAL_ARG
+    assert frames == [bytes([RESP_CODE_ERR, expected])]
+    bridge.send_channel_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", [b"hello", "é".encode() * 84])
+async def test_openhop_channel_hash_receipt_matches_real_plain_send_without_changing_rf(text):
+    injector = AsyncMock(return_value=True)
+    bridge = CompanionBridge(LocalIdentity(), injector, node_name="Hash receipt")
+    assert bridge.set_channel(1, "test", b"\x02" * 16)
+    server, frames = _make_capture_server(bridge)
+    timestamp = 1798471500
+
+    await server._handle_cmd(
+        bytes([CMD_SEND_CHANNEL_TXT_MSG, 0, 1]) + struct.pack("<I", timestamp) + text
+    )
+    await server._handle_cmd(
+        bytes([CMD_SEND_CHANNEL_TXT_MSG]) + _hash_send_payload(timestamp=timestamp, text=text)
+    )
+
+    assert injector.await_count == 2  # Exactly once per explicit command, only fake transport.
+    plain, opted_in = [call.args[0] for call in injector.await_args_list]
+    assert plain.write_to() == opted_in.write_to()
+    assert frames == [
+        bytes([RESP_CODE_OK]),
+        bytes([RESP_CODE_OPENHOP_EXTENSION])
+        + OPENHOP_CHANNEL_HASH_MARKER
+        + bytes([1])
+        + struct.pack("<I", timestamp)
+        + opted_in.calculate_packet_hash(),
+    ]
+    assert len(frames[1]) == 44
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "result", [True, SentResult(success=True), SentResult(success=True, packet_hash=b"short")]
+)
+async def test_openhop_channel_hash_send_without_usable_hash_returns_only_success(result):
+    server, frames, bridge = _ext_server(send_result=result)
+
+    await server._cmd_send_channel_txt_msg(_hash_send_payload())
+
+    assert frames == [bytes([RESP_CODE_OK])]
+    bridge.send_channel_message.assert_awaited_once_with(1, "hello", timestamp=1234)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result", [False, SentResult(success=False, packet_hash=bytes(range(32)))])
+async def test_openhop_channel_hash_send_failure_never_emits_receipt(result):
+    server, frames, bridge = _ext_server(send_result=result)
+
+    await server._cmd_send_channel_txt_msg(_hash_send_payload())
+
+    assert frames == [bytes([RESP_CODE_ERR, ERR_CODE_NOT_FOUND])]
+    assert bridge.send_channel_message.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", [b"", b"\x00", b"hello\x00there", b"\xff", b"x" * 170])
+async def test_openhop_channel_hash_send_bad_text_is_rejected_before_channel_lookup(text):
+    server, frames, bridge = _ext_server(channel=False)
+
+    await server._cmd_send_channel_txt_msg(_hash_send_payload(text=text))
+
+    assert frames == [bytes([RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG])]
+    bridge.send_channel_message.assert_not_awaited()
+    bridge.get_channel.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_openhop_channel_hash_send_unknown_channel_never_sends():
+    server, frames, bridge = _ext_server(channel=False)
+
+    await server._cmd_send_channel_txt_msg(_hash_send_payload())
+
+    assert frames == [bytes([RESP_CODE_ERR, ERR_CODE_NOT_FOUND])]
+    bridge.send_channel_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_openhop_channel_hash_receipts_stay_with_each_concurrent_companion():
+    first_result = asyncio.get_running_loop().create_future()
+    second_result = asyncio.get_running_loop().create_future()
+    first, first_frames, first_bridge = _ext_server()
+    second, second_frames, second_bridge = _ext_server()
+
+    async def wait_first(*args, **kwargs):
+        return await first_result
+
+    async def wait_second(*args, **kwargs):
+        return await second_result
+
+    first_bridge.send_channel_message.side_effect = wait_first
+    second_bridge.send_channel_message.side_effect = wait_second
+    first_task = asyncio.create_task(first._cmd_send_channel_txt_msg(_hash_send_payload(1, 1234)))
+    second_task = asyncio.create_task(second._cmd_send_channel_txt_msg(_hash_send_payload(2, 1235)))
+    second_hash, first_hash = bytes([2]) * 32, bytes([1]) * 32
+    second_result.set_result(SentResult(success=True, packet_hash=second_hash))
+    await second_task
+    first_result.set_result(SentResult(success=True, packet_hash=first_hash))
+    await first_task
+
+    prefix = bytes([RESP_CODE_OPENHOP_EXTENSION]) + OPENHOP_CHANNEL_HASH_MARKER
+    assert first_frames == [prefix + bytes([1]) + struct.pack("<I", 1234) + first_hash]
+    assert second_frames == [prefix + bytes([2]) + struct.pack("<I", 1235) + second_hash]
 
 
 # ---------------------------------------------------------------------------
