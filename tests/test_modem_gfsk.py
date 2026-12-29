@@ -153,7 +153,8 @@ class WirePeer:
                 if cmd == 0xA0:
                     self.cookie = payload[4:8]
                     mode = b"\1" if self.expect_tx else b""
-                    assert payload == struct.pack("<BBH", 1, self.preset, 30000) + self.cookie + mode
+                    header = struct.pack("<BBH", 1, self.preset, 30000)
+                    assert payload == header + self.cookie + mode
                 else:
                     assert payload == self.cookie + struct.pack("<H", 30000)
                 response = w.build_frame(
@@ -720,6 +721,7 @@ async def test_backoff_spans_latched_header_on_62k5_sf7(monkeypatch):
         lease = await p.radio.open_gfsk_duplex()
         assert 1373 <= elapsed_ms < 2000 and not p.sends
         await lease.close()
+
 
 @pytest.mark.parametrize("backend", TRANSPORTS)
 @pytest.mark.parametrize("duplex", [False, True])
