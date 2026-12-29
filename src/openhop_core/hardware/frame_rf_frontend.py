@@ -117,16 +117,16 @@ class FrameRfControls:
         return value
 
     async def open_gfsk_rx(
-        self, *, permitted: Optional[Callable[[], bool]] = None
+        self, *, preset: int = 3, permitted: Optional[Callable[[], bool]] = None
     ) -> ModemGfskSession:
-        """Temporarily listen on the modem's 915 MHz preset using the existing worker."""
-        return await ModemGfskSession(self, duplex=False).open(permitted=permitted)
+        """Temporarily listen on the selected modem preset using the existing worker."""
+        return await ModemGfskSession(self, preset=preset, duplex=False).open(permitted=permitted)
 
     async def open_gfsk_duplex(
-        self, *, permitted: Optional[Callable[[], bool]] = None
+        self, *, preset: int = 3, permitted: Optional[Callable[[], bool]] = None
     ) -> ModemGfskSession:
-        """Explicitly request preset-3 TX/RX. No fallback to an RX-only lease."""
-        return await ModemGfskSession(self, duplex=True).open(permitted=permitted)
+        """Explicitly request TX/RX on the selected preset. No fallback to an RX-only lease."""
+        return await ModemGfskSession(self, preset=preset, duplex=True).open(permitted=permitted)
 
     def _dispatch_gfsk(self, cmd: int, payload: bytes) -> bool:
         """Consume GFSK events even outside leases; never forward them as LoRa."""
