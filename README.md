@@ -100,10 +100,14 @@ The caller must manage exclusive physical access, credentials and deadlines.
 
 ### Experimental USB and TCP modem GFSK leases
 
-Use a configured `USBLoRaRadio` or `TCPLoRaRadio` with the matching preset-3 modem
+Use a configured `USBLoRaRadio` or `TCPLoRaRadio` with the matching modem
 firmware. Its owner must suspend mesh traffic and competing radio controls
 first. `await radio.open_gfsk_rx()` is receive-only. For duplex-capable
-modems, `await radio.open_gfsk_duplex()` explicitly requests TX/RX at 915 MHz.
+modems, `await radio.open_gfsk_duplex()` explicitly requests TX/RX.
+Both methods accept `preset=1` (433.175 MHz), `preset=2` (864.100 MHz) or
+`preset=3` (915.000 MHz, default). Match the bootloader and RF hardware.
+Capability flags do not list bands. Older firmware may reject presets 1 and 2;
+the driver never switches bands automatically.
 Check local RF rules before enabling TX. The driver uses the existing reader;
 never open a second connection to the same modem. TCP duplex requires a token.
 USB uses the configured serial handle and no TCP token. After disconnect,

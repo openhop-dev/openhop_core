@@ -99,6 +99,7 @@ class WirePeer:
     """Exercise the actual receive thread, including coalesced responses and events."""
 
     def __init__(self, caps=0x30):
+        self.preset = 3
         self.caps = caps
         self.flags = 3
         self.expect_tx = True
@@ -152,11 +153,11 @@ class WirePeer:
                 if cmd == 0xA0:
                     self.cookie = payload[4:8]
                     mode = b"\1" if self.expect_tx else b""
-                    assert payload == struct.pack("<BBH", 1, 3, 30000) + self.cookie + mode
+                    assert payload == struct.pack("<BBH", 1, self.preset, 30000) + self.cookie + mode
                 else:
                     assert payload == self.cookie + struct.pack("<H", 30000)
                 response = w.build_frame(
-                    0xA4, struct.pack("<BBBBHH", 1, 1, 3, self.flags, 29900, 0)
+                    0xA4, struct.pack("<BBBBHH", 1, 1, self.preset, self.flags, 29900, 0)
                 )
             else:
                 assert cmd == 0xA6 and payload[:4] == self.cookie
@@ -506,8 +507,10 @@ async def test_explicit_enter_refusal_is_preserved_without_exit(backend, code):
     async with backend() as p:
         p.frames.clear()
         p.exchange = refuse_enter(code)
+        p.preset = 2
         with pytest.raises(RuntimeError) as exc:
-            await p.radio.open_gfsk_duplex()
+            await p.radio.open_gfsk_duplex(preset=2)
+        assert {b[1] for cmd, b, _ in p.frames if cmd == 0xA0} == {2}
         commands = [cmd for cmd, _, _ in p.frames]
         assert 0xA3 not in commands, commands
         assert (exc.value.command, exc.value.code) == (0xA0, code)
@@ -717,3 +720,31 @@ async def test_backoff_spans_latched_header_on_62k5_sf7(monkeypatch):
         lease = await p.radio.open_gfsk_duplex()
         assert 1373 <= elapsed_ms < 2000 and not p.sends
         await lease.close()
+
+@pytest.mark.parametrize("backend", TRANSPORTS)
+@pytest.mark.parametrize("duplex", [False, True])
+@pytest.mark.parametrize("preset", [1, 2, 3])
+async def test_selected_preset(backend, duplex, preset):
+    async with backend() as p:
+        p.flags, p.expect_tx, p.preset = (3 if duplex else 1), duplex, preset
+        opener = p.radio.open_gfsk_duplex if duplex else p.radio.open_gfsk_rx
+        session = await opener(preset=preset)
+        assert session.preset == preset
+        session._renew_at = 0
+        await session.receive(0)
+        assert p.frames[-1][0] == 0xA2
+        p.preset = 1 if preset != 1 else 3
+        session._renew_at = 0
+        with pytest.raises(RuntimeError, match="Unexpected modem receive mode"):
+            await session.receive(0)
+        await session.close()
+        assert [b[1] for c, b, _ in p.frames if c == 0xA0] == [preset]
+        assert [c for c, _, _ in p.frames][-2:] == [0xA3, 0x11]
+
+
+@pytest.mark.parametrize("preset", [True, False, 1.0, "2", 0, 4, None])
+async def test_invalid_preset_before_io(preset):
+    async with WirePeer() as p:
+        with pytest.raises(ValueError):
+            await p.radio.open_gfsk_rx(preset=preset)
+        assert not p.frames
