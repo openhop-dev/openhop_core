@@ -20,13 +20,18 @@ from openhop_core.protocol.constants import (
     ADVERT_FLAG_IS_ROOM_SERVER,
     ADVERT_FLAG_IS_SENSOR,
     PAYLOAD_TYPE_GRP_DATA,
+    PAYLOAD_TYPE_GRP_TXT,
     PAYLOAD_TYPE_TRACE,
     ROUTE_TYPE_DIRECT,
     ROUTE_TYPE_FLOOD,
     ROUTE_TYPE_TRANSPORT_DIRECT,
     ROUTE_TYPE_TRANSPORT_FLOOD,
 )
-from openhop_core.protocol.utils import determine_contact_type_from_flags, get_contact_type_name
+from openhop_core.protocol.utils import (
+    derive_channel_hash,
+    determine_contact_type_from_flags,
+    get_contact_type_name,
+)
 
 # ---------------------------------------------------------------------------
 # ResponseWaiter
@@ -640,6 +645,42 @@ async def test_group_data_packet_is_queued_for_sync():
     assert queued.channel_idx == 0
     assert queued.channel_data_type == 0x1234
     assert queued.channel_data_payload == b"\xaa\xbb"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name, delivered", [("", False), ("Zero", True)])
+@pytest.mark.parametrize("payload_type", [PAYLOAD_TYPE_GRP_TXT, PAYLOAD_TYPE_GRP_DATA])
+async def test_cleared_channel_slot_ignores_zero_key_traffic(payload_type, name, delivered):
+    """Clients clear a slot by setting an empty name and a zero secret. Like
+    MeshCore's searchChannelsByHash, a slot without a name is not matched."""
+    zero_key = b"\x00" * 32
+    if payload_type == PAYLOAD_TYPE_GRP_TXT:
+        packet = PacketBuilder.create_group_datagram(
+            "Zero",
+            LocalIdentity(),
+            "hello",
+            "Bot",
+            [{"name": "Zero", "secret": zero_key.hex()}],
+            timestamp=1_700_000_000,
+        )
+    else:
+        packet = PacketBuilder.create_group_data_packet(
+            PAYLOAD_TYPE_GRP_DATA,
+            channel_hash=derive_channel_hash(zero_key),
+            channel_secret=zero_key,
+            plaintext=b"\x34\x12\x02\xaa\xbb",
+            secret=zero_key,
+        )
+
+    async def _inj(pkt, wait_for_ack=False):
+        return True
+
+    bridge = CompanionBridge(LocalIdentity(), _inj, node_name="Test")
+    assert bridge.set_channel(0, name, zero_key)
+
+    await bridge.process_received_packet(packet)
+
+    assert (bridge.sync_next_message() is not None) is delivered
 
 
 # ---------------------------------------------------------------------------

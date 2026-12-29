@@ -87,7 +87,8 @@ class GroupTextHandler(BaseHandler):
         The channel hash is only 1 byte, so collisions between channels
         with different PSKs are expected (~0.4 % per foreign channel).
         The firmware handles this by trying each match until HMAC validates;
-        we do the same.
+        we do the same.  A channel with an empty name is a cleared slot and
+        is skipped: its zero key would match traffic sent with an unset PSK.
         """
         if not self.channel_db:
             self.log("No channel database available")
@@ -97,6 +98,8 @@ class GroupTextHandler(BaseHandler):
             channels = self.channel_db.get_channels()
             matches = []
             for channel in channels:
+                if channel.get("name") == "":
+                    continue
                 if "secret" in channel:
                     calculated_hash = self._derive_channel_hash(channel["secret"])
                     if calculated_hash == channel_hash:
