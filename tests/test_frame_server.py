@@ -402,6 +402,100 @@ async def test_cmd_send_channel_data_unknown_channel():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("adv_type", "edited_type", "name", "has_advert"),
+    [(1, 1, "Edited", True), (2, 2, "", True), (1, 2, "Edited", True), (1, 2, "Edited", False)],
+)
+async def test_contact_edit_preserves_cached_advert_and_sync_cursor(
+    adv_type, edited_type, name, has_advert
+):
+    """An app edit must not make subsequent export/nearby sharing lose its blob."""
+    from openhop_core.companion.frame_server.frames import _encode_contact_fields
+    from openhop_core.protocol import Packet, PacketBuilder
+
+    peer = LocalIdentity(bytes([0x42]) * 32)
+    injector = AsyncMock(return_value=True)
+    bridge = CompanionBridge(LocalIdentity(bytes([0x43]) * 32), injector)
+    pubkey = peer.get_public_key()
+    advert = PacketBuilder.create_advert(peer, "Original").write_to()
+    bridge.contacts.add(
+        Contact(
+            public_key=pubkey,
+            name="Original",
+            adv_type=adv_type,
+            sync_since=1234567890,
+            last_advert_packet=advert if has_advert else None,
+        )
+    )
+    server, frames = _make_capture_server(bridge)
+    server._save_contacts = AsyncMock()
+    requested = Contact(
+        public_key=pubkey,
+        name=name,
+        adv_type=edited_type,
+        flags=0x91,
+        out_path_len=0,
+        out_path=b"",
+        lastmod=1234567891,
+    )
+
+    await server._cmd_add_update_contact(_encode_contact_fields(requested))
+    actual = bridge.contacts.get_by_key(pubkey)
+    assert actual.name == name
+    assert actual.adv_type == edited_type
+    assert actual.flags == 0x91
+    assert actual.sync_since == 1234567890
+    assert actual.last_advert_packet == (advert if has_advert else None)
+    assert frames == [bytes([RESP_CODE_OK])]
+
+    await server._cmd_get_contact_by_key(pubkey)
+    assert frames[-1] == bytes([RESP_CODE_CONTACT]) + _encode_contact_fields(requested)
+    await server._cmd_export_contact(pubkey)
+    if not has_advert:
+        assert frames[-1] == bytes([RESP_CODE_ERR, ERR_CODE_NOT_FOUND])
+        await server._cmd_share_contact(pubkey)
+        assert frames[-1] == bytes([RESP_CODE_ERR, ERR_CODE_TABLE_FULL])
+        injector.assert_not_awaited()
+        return
+    assert frames[-1] == bytes([11]) + advert  # RESP_CODE_EXPORT_CONTACT
+    await server._cmd_share_contact(pubkey)
+    injector.assert_awaited_once()
+    sent = injector.await_args.args[0]
+    cached = Packet()
+    assert cached.read_from(advert)
+    assert bytes(sent.payload) == bytes(cached.payload)
+    assert list(sent.transport_codes) == [0, 0]
+    assert sent.path_len == 0
+    assert frames[-1] == bytes([RESP_CODE_OK])
+
+
+@pytest.mark.asyncio
+async def test_contact_add_keeps_new_identity_blob_and_sync_defaults():
+    """Preserving an existing peer must not invent hidden state for a new one."""
+    from openhop_core.companion.frame_server.frames import _encode_contact_fields
+
+    injector = AsyncMock(return_value=True)
+    bridge = CompanionBridge(LocalIdentity(bytes([0x43]) * 32), injector)
+    pubkey = LocalIdentity(bytes([0x42]) * 32).get_public_key()
+    server, frames = _make_capture_server(bridge)
+    server._save_contacts = AsyncMock()
+    requested = Contact(public_key=pubkey, name="New", adv_type=2, out_path_len=0)
+
+    await server._cmd_add_update_contact(_encode_contact_fields(requested))
+    actual = bridge.contacts.get_by_key(pubkey)
+    assert actual.sync_since == 0
+    assert actual.last_advert_packet is None
+    assert actual.name == "New"
+    assert actual.adv_type == 2
+    assert frames == [bytes([RESP_CODE_OK])]
+    await server._cmd_export_contact(pubkey)
+    assert frames[-1] == bytes([RESP_CODE_ERR, ERR_CODE_NOT_FOUND])
+    await server._cmd_share_contact(pubkey)
+    assert frames[-1] == bytes([RESP_CODE_ERR, ERR_CODE_TABLE_FULL])
+    injector.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_cmd_add_update_contact_writes_single_ok_response():
     """CMD_ADD_UPDATE_CONTACT should emit one response frame (OK only)."""
     bridge = Mock()

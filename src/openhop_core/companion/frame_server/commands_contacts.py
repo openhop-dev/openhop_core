@@ -152,6 +152,12 @@ class _ContactCommandsMixin:
             gps_lat=gps_lat,
             gps_lon=gps_lon,
         )
+        # These fields have no app-frame representation. Firmware updates the
+        # existing ContactInfo in place and retains its signed advert blob.
+        existing = self.bridge.get_contact_by_key(pubkey)
+        if isinstance(existing, Contact):
+            contact.sync_since = existing.sync_since
+            contact.last_advert_packet = existing.last_advert_packet
         ok = self.bridge.add_update_contact(contact)
         # Keep command/response parity: return a single frame for CMD_ADD_UPDATE_CONTACT.
         # Sending an extra RESP_CODE_CONTACT frame can desync some companion clients.
