@@ -79,6 +79,34 @@ from .rx_delivery import RxCallback, deliver_rx_packet
 logger = logging.getLogger("TCPLoRaRadio")
 
 
+def _configure_socket_keepalive(sock: socket.socket) -> None:
+    """Enable OS-level TCP keepalive and user timeout on the modem socket."""
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except OSError as exc:
+        logger.warning("Failed to enable SO_KEEPALIVE on modem socket: %s", exc)
+        return
+
+    idle_opt = getattr(socket, "TCP_KEEPIDLE", None)
+    if idle_opt is None:
+        # macOS exposes per-socket keepalive idle seconds as TCP_KEEPALIVE.
+        idle_opt = getattr(socket, "TCP_KEEPALIVE", None)
+
+    tcp_options = (
+        (idle_opt, 15),
+        (getattr(socket, "TCP_KEEPINTVL", None), 5),
+        (getattr(socket, "TCP_KEEPCNT", None), 3),
+        (getattr(socket, "TCP_USER_TIMEOUT", None), 15000),
+    )
+    for opt, value in tcp_options:
+        if opt is None:
+            continue
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, opt, value)
+        except OSError as exc:
+            logger.debug("Optional TCP socket option %s unsupported: %s", opt, exc)
+
+
 # Import LoRaRadio base conditionally — allows standalone testing
 try:
     from openhop_core.hardware.base import LoRaRadio
@@ -190,6 +218,10 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
         # TX lock
         self._tx_lock = asyncio.Lock()
 
+        # Consecutive command timeout tracking for half-open socket recovery
+        self._consecutive_timeouts = 0
+        self._max_consecutive_timeouts = 3
+
         # Stats
         self._tx_count = 0
         self._rx_count = 0
@@ -235,6 +267,8 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
             self._sock.connect((self.host, self.port))
             # TCP_NODELAY mirrors the firmware side and avoids Nagle delay
             self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            _configure_socket_keepalive(self._sock)
+            self._consecutive_timeouts = 0
             logger.info(f"TCP connected to {self.host}:{self.port}")
             connected = True
 
@@ -609,19 +643,25 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
     def _close_sock(self):
         self._rf_reconnecting = True
         self._rf_retire_link()
-        if self._sock is not None:
+        sock = self._sock
+        self._sock = None
+        if sock is not None:
             try:
-                self._sock.close()
+                sock.shutdown(socket.SHUT_RDWR)
             except Exception:
                 pass
-            self._sock = None
+            try:
+                sock.close()
+            except Exception:
+                pass
 
     def _sock_write(self, data: bytes):
         """Thread-safe write to the TCP socket."""
-        if self._sock is None:
-            raise ConnectionError("socket not open")
         with self._sock_lock:
-            self._sock.sendall(data)
+            sock = self._sock
+            if sock is None:
+                raise ConnectionError("socket not open")
+            sock.sendall(data)
 
     def _auth_sync(self, timeout: float = 3.0) -> bool:
         """Send CMD_AUTH with token payload, expect CMD_AUTH_OK."""
@@ -811,6 +851,8 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
             self._sock.settimeout(self.connect_timeout)
             self._sock.connect((self.host, self.port))
             self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            _configure_socket_keepalive(self._sock)
+            self._consecutive_timeouts = 0
             logger.info(f"TCP re-connected to {self.host}:{self.port}")
             if self.token and not self._auth_sync(timeout=3.0):
                 logger.error("Reconnect: AUTH rejected")
@@ -864,20 +906,22 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
 
         while not self._stop_event.is_set():
             try:
-                if self._sock is None:
+                sock = self._sock
+                if sock is None:
                     # Deferred-connect mode: begin() couldn't reach the
                     # modem, so we drive the reconnect ourselves with the
                     # same exponential backoff used after a runtime drop.
                     # Returns False if stop_event fires while waiting.
+                    buf.clear()
                     if not self._reconnect_with_backoff():
                         return
                     buf.clear()
                     continue
 
                 # Short recv timeout so stop_event is honoured promptly
-                self._sock.settimeout(0.1)
                 try:
-                    chunk = self._sock.recv(4096)
+                    sock.settimeout(0.1)
+                    chunk = sock.recv(4096)
                 except socket.timeout:
                     continue
                 except (OSError, ConnectionError) as e:
@@ -953,6 +997,8 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
 
     def _dispatch_frame(self, cmd: int, payload: bytes):
         """Route a received frame."""
+        # Any valid CRC-checked frame from the modem proves the TCP link is alive.
+        self._consecutive_timeouts = 0
         if self._dispatch_gfsk(cmd, payload):
             return
 
@@ -1065,15 +1111,27 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
                 try:
                     self._sock_write(frame)
                 except (OSError, ConnectionError) as e:
-                    logger.error(f"TCP write failed: {e}")
+                    logger.error(f"TCP write failed: {e} — closing socket for reconnect")
+                    self._consecutive_timeouts = 0
+                    self._close_sock()
                     return None
 
                 try:
                     await asyncio.wait_for(evt.wait(), timeout=max(0, deadline - time.monotonic()))
                 except asyncio.TimeoutError:
+                    self._consecutive_timeouts += 1
                     logger.warning(f"Timeout: cmd=0x{cmd:02X} → expected 0x{expect_cmd:02X}")
+                    if self._consecutive_timeouts >= self._max_consecutive_timeouts:
+                        logger.error(
+                            "Consecutive modem command timeouts (%d) — closing TCP socket "
+                            "to force reconnect",
+                            self._consecutive_timeouts,
+                        )
+                        self._consecutive_timeouts = 0
+                        self._close_sock()
                     return None
 
+                self._consecutive_timeouts = 0
                 return self._response_data.get(expect_cmd)
 
             finally:
