@@ -11,6 +11,7 @@ from typing import Callable
 from . import protocol_constants as w
 
 ENTER, STATUS, RENEW, EXIT, STATE, RECEIVE, TX, RESULT = range(0xA0, 0xA8)
+GFSK_PRESETS = {1: 433_175_000, 2: 864_100_000, 3: 915_000_000}
 TTL_MS = 30000
 # Span a latched SF7/BW62.5 header guard without overriding modem admission.
 _ENTER_BACKOFF = (0.10, 0.20, 0.40, 0.80)
@@ -37,9 +38,12 @@ class GfskTxResult:
 
 
 class ModemGfskSession:
-    """One preset-3 borrow. All commands run on the driver's event loop."""
+    """One fixed-preset borrow. All commands run on the driver's event loop."""
 
-    def __init__(self, radio, *, duplex: bool):
+    def __init__(self, radio, *, duplex: bool, preset: int = 3):
+        if type(preset) is not int or preset not in GFSK_PRESETS:
+            raise ValueError("GFSK preset must be 1, 2 or 3")
+        self._preset = preset
         self._duplex = duplex
         self._tx_failed = False
         self._last_tag = 0
@@ -53,6 +57,11 @@ class ModemGfskSession:
         self._config = None
         self._refusal: int | None = None
         self._entered = False
+
+    @property
+    def preset(self) -> int:
+        """Modem preset ID selected for this session."""
+        return self._preset
 
     @property
     def duplex(self) -> bool:
@@ -91,7 +100,7 @@ class ModemGfskSession:
         if (version, mode, preset, features) != (
             1,
             int(active),
-            3 if active else 0,
+            self.preset if active else 0,
             3 if active and self.duplex else 1,
         ):
             raise RuntimeError("Unexpected modem receive mode")
@@ -167,7 +176,7 @@ class ModemGfskSession:
                 self._config = await self._request(w.CMD_GET_CONFIG, expect=w.CMD_CONFIG_RESP)
                 if len(self._config) != w.RADIO_CONFIG_SIZE:
                     raise RuntimeError("Cannot snapshot LoRa configuration")
-                request = struct.pack("<BBH", 1, 3, TTL_MS) + self.cookie
+                request = struct.pack("<BBH", 1, self.preset, TTL_MS) + self.cookie
                 await self._enter(request + (b"\x01" if self.duplex else b""), permitted)
                 return self
             except BaseException as exc:

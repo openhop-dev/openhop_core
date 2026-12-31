@@ -2272,20 +2272,18 @@ class TestEventOrdering:
         radio._handle_interrupt()
         assert radio._pending_rx_irq_status & mock_lora.IRQ_RX_DONE
 
-        task = asyncio.get_running_loop().create_task(radio._rx_irq_background_task())
-        await _wait_condition(lambda: received == [b"test"], timeout=1.0)
-
-        # The RX consumer must claim and clear the corresponding software latch,
-        # preventing the pre-TX drain from delivering the same packet again.
-        assert (radio._pending_rx_irq_status & mock_lora.IRQ_RX_DONE) == 0
-
-        await radio._drain_pending_rx_irq_before_buffer_reuse()
-        assert received == [b"test"]
-
-        radio._initialized = False
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        task = radio._rx_irq_task  # set_rx_callback already started the consumer
+        try:
+            await _wait_condition(lambda: received == [b"test"], timeout=1.0)
+            # The pre-TX drain must not deliver the same packet again.
+            assert (radio._pending_rx_irq_status & mock_lora.IRQ_RX_DONE) == 0
+            await radio._drain_pending_rx_irq_before_buffer_reuse()
+            assert received == [b"test"]
+        finally:
+            radio._initialized = False
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
     async def test_rx_done_survives_later_progress_irq_before_rx_task_runs(
         self, radio, mock_lora
@@ -2308,7 +2306,7 @@ class TestEventOrdering:
         assert radio._pending_rx_irq_status & IRQ_RX_DONE
 
         radio._rx_done_event.set()
-        task = asyncio.get_running_loop().create_task(radio._rx_irq_background_task())
+        task = radio._rx_irq_task  # set_rx_callback already started the consumer
         try:
             await _wait_condition(lambda: received == [b"test"], timeout=1.0)
         finally:
@@ -2703,6 +2701,13 @@ class TestTxRxPinControl:
 # ===========================================================================
 
 
+def _sx126x_module():
+    # Python 3.10 dotted patch lookup can resolve the exported class, not its module.
+    from importlib import import_module
+
+    return import_module("openhop_core.hardware.lora.LoRaRF.SX126x")
+
+
 class TestBusyReadiness:
     @pytest.mark.parametrize("phase,opcode", [("restore", 0x80), ("retune", 0x02)])
     async def test_wrapper_reports_command_busy_failure(self, radio, caplog, phase, opcode):
@@ -2725,7 +2730,7 @@ class TestBusyReadiness:
         previous = (radio.frequency, radio.bandwidth, radio.spreading_factor, radio.coding_rate)
         clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep)
         with (
-            patch("openhop_core.hardware.lora.LoRaRF.SX126x.time", clock),
+            patch.object(_sx126x_module(), "time", clock),
             caplog.at_level(5, logger="SX1262_wrapper"),
         ):
             if phase == "restore":
@@ -2775,7 +2780,7 @@ class TestBusyReadiness:
         spi = Mock()
         chip.set_spi_transport(spi)
         clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep)
-        with patch("openhop_core.hardware.lora.LoRaRF.SX126x.time", clock):
+        with patch.object(_sx126x_module(), "time", clock):
             with pytest.raises(TimeoutError, match=f"BUSY.*0x{opcode:02X}"):
                 operation(chip)
         assert now == pytest.approx(5.0)
@@ -2828,7 +2833,7 @@ class TestBusyReadiness:
         radio._gpio_manager._backend = "periphery"
         clock = SimpleNamespace(monotonic=lambda: now, time=lambda: now, sleep=sleep)
         with (
-            patch("openhop_core.hardware.lora.LoRaRF.SX126x.time", clock),
+            patch.object(_sx126x_module(), "time", clock),
             patch("openhop_core.hardware.sx1262_wrapper.time", clock),
             caplog.at_level(logging.ERROR, logger="SX1262_wrapper"),
         ):
@@ -2856,7 +2861,7 @@ class TestBusyReadiness:
         chip._busy = 20
         chip.set_gpio_manager(SimpleNamespace(_pins={20: pin}))
         clock = SimpleNamespace(monotonic=Mock(), sleep=Mock())
-        with patch("openhop_core.hardware.lora.LoRaRF.SX126x.time", clock):
+        with patch.object(_sx126x_module(), "time", clock):
             assert chip.busyCheck(timeout=timeout) is high
         pin.read.assert_called_once_with()
         clock.monotonic.assert_not_called()
@@ -2881,7 +2886,7 @@ class TestBusyReadiness:
         chip.set_gpio_manager(SimpleNamespace(_pins={20: pin}))
         # No wall clock: a clock correction must not affect a BUSY deadline.
         clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep)
-        with patch("openhop_core.hardware.lora.LoRaRF.SX126x.time", clock):
+        with patch.object(_sx126x_module(), "time", clock):
             assert chip.busyCheck(timeout=2) is (not clears)
         assert now == pytest.approx(0.001 if clears else 0.002)
         assert sleeps and all(0 < delay <= 0.0005 for delay in sleeps)
@@ -2902,7 +2907,7 @@ class TestBusyReadiness:
         chip._busy = 20
         chip.set_gpio_manager(SimpleNamespace(_pins={20: pin}))
         clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep)
-        with patch("openhop_core.hardware.lora.LoRaRF.SX126x.time", clock):
+        with patch.object(_sx126x_module(), "time", clock):
             assert chip.busyCheck() is True
         assert now == pytest.approx(5.0)
 
@@ -3102,7 +3107,7 @@ class TestTraceDiagnostics:
         chip.set_spi_transport(spi)
         clock = SimpleNamespace(monotonic=Mock(side_effect=[10.0, 10.002]))
         with (
-            patch("openhop_core.hardware.lora.LoRaRF.SX126x.time", clock),
+            patch.object(_sx126x_module(), "time", clock),
             caplog.at_level(level, logger="SX126x"),
         ):
             assert chip._writeBytes(opcode, (1, 2, 3), 3) is None
@@ -3147,8 +3152,8 @@ class TestTraceDiagnostics:
         def check_log(*args):
             assert state["cs_high"], "TRACE must not hold chip select low during logging"
 
-        with caplog.at_level(5, logger="SX126x"), patch(
-            "openhop_core.hardware.lora.LoRaRF.SX126x.logger.log", side_effect=check_log
+        with caplog.at_level(5, logger="SX126x"), patch.object(
+            _sx126x_module().logger, "log", side_effect=check_log
         ) as log:
             chip._writeBytes(0x82, (0xFF,) * 3, 3)
         assert log.call_count == 2
@@ -3166,7 +3171,7 @@ class TestTraceDiagnostics:
         chip.set_spi_transport(spi)
         clock = SimpleNamespace(monotonic=Mock(side_effect=[10.0, 10.002]))
         with (
-            patch("openhop_core.hardware.lora.LoRaRF.SX126x.time", clock),
+            patch.object(_sx126x_module(), "time", clock),
             caplog.at_level(level, logger="SX126x"),
         ):
             assert chip.readBuffer(0x80, 2) == (0x11, 0x22)
