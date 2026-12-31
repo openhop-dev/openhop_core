@@ -2,7 +2,7 @@ from openhop_core import CryptoUtils, LocalIdentity, MeshNode, Packet, __version
 
 
 def test_version():
-    assert __version__ == "1.1.5.dev20"
+    assert __version__ == "1.1.5.dev21"
 
 
 def test_import():

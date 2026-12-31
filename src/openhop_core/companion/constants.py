@@ -366,6 +366,9 @@ OPENHOP_CHANNEL_SCOPE_PROBE = 0x81
 # Independent opt-in contract for channel sends with a packet-hash receipt.
 OPENHOP_CHANNEL_HASH_PROBE = 0x82
 OPENHOP_CHANNEL_TXT_WITH_HASH = 0x83
+# Independent opt-in scoped sends with the same packet-hash receipt.
+OPENHOP_CHANNEL_SCOPED_HASH_PROBE = 0x84
+OPENHOP_CHANNEL_TXT_SCOPED_WITH_HASH = 0x85
 # Response code for a capability-probe reply. Clear of both the firmware
 # RESP_CODE_* range (0..29) and the PUSH_CODE_* range (0x80..0x90).
 RESP_CODE_OPENHOP_EXTENSION = 0xF0
@@ -375,6 +378,7 @@ RESP_CODE_OPENHOP_EXTENSION = 0xF0
 OPENHOP_EXTENSION_MARKER = b"OHREG2"
 # Does not revise OHREG2: hash receipts have their own capability marker.
 OPENHOP_CHANNEL_HASH_MARKER = b"OHCH01"
+OPENHOP_CHANNEL_SCOPED_HASH_MARKER = b"OHSH01"
 OPENHOP_CHANNEL_HASH_SIZE = 32
 # Reserved bytes that pad a probe out to command 3's minimum parse length, so a
 # server without these extensions still reads it as a well-formed command 3.

@@ -140,6 +140,30 @@ and distinguish an unavailable or interrupted capture from zero repeats. Raw
 frames over the companion frame limit and frames shed under queue pressure may
 be omitted, so this is a count of observed copies, not a mesh-wide total.
 
+### Hash receipts for scoped channel sends
+
+Scoped receipts are a separate opt-in capability; `OHREG2` and `OHCH01` alone
+do not advertise it. Probe with `[0x03][0x84][five zero bytes]`
+(`OPENHOP_CHANNEL_SCOPED_HASH_PROBE`). The read-only response is
+`[0xF0][OHSH01][companion public key:32]` (39 bytes). Validate the exact marker
+and full companion identity on every connection, as with the normal hash probe.
+Probe length, reserved-byte and identity checks are unchanged.
+
+After that probe succeeds, send with `OPENHOP_CHANNEL_TXT_SCOPED_WITH_HASH`
+(`0x85`) in place of the scoped send's `0x80` subtype. The remaining request
+layout, 24–176-byte frame limit, key/text validation and per-message scope
+behaviour are exactly those documented below. It uses the same scoped send
+path once; it does not change default or transient scope settings.
+
+Success returns the same 44-byte **`OHCH01` receipt** documented above, instead
+of OK. Failed sends keep the scoped command's error mapping. A successful
+legacy bridge without a usable hash returns one OK: sent, hash unavailable.
+Never retry a send just to obtain a hash. The original `0x80` scoped command
+continues to return only OK on success, including when its bridge has a hash.
+Older servers reject the new subtypes without transmitting; clients must not
+fall back to an unscoped send. A hash receipt is not RF reception evidence;
+the same real-RX matching and local-echo exclusions still apply.
+
 ## Scoped channel text send
 
 Sends one channel text message under a caller-supplied transport key, whatever

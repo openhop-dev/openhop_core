@@ -25,7 +25,10 @@ from ..constants import (
     OPENHOP_CHANNEL_HASH_PROBE,
     OPENHOP_CHANNEL_HASH_SIZE,
     OPENHOP_CHANNEL_SCOPE_PROBE,
+    OPENHOP_CHANNEL_SCOPED_HASH_MARKER,
+    OPENHOP_CHANNEL_SCOPED_HASH_PROBE,
     OPENHOP_CHANNEL_TXT_SCOPED,
+    OPENHOP_CHANNEL_TXT_SCOPED_WITH_HASH,
     OPENHOP_CHANNEL_TXT_WITH_HASH,
     OPENHOP_EXTENSION_MARKER,
     OPENHOP_SCOPE_PROBE_RESERVED_LEN,
@@ -163,11 +166,16 @@ class _MessagingCommandsMixin:
         if txt_type == OPENHOP_CHANNEL_HASH_PROBE:
             self._openhop_channel_hash_probe(data)
             return
+        if txt_type == OPENHOP_CHANNEL_SCOPED_HASH_PROBE:
+            self._openhop_channel_hash_probe(data, OPENHOP_CHANNEL_SCOPED_HASH_MARKER)
+            return
         if txt_type == OPENHOP_CHANNEL_TXT_WITH_HASH:
             await self._openhop_send_channel_txt_with_hash(data)
             return
-        if txt_type == OPENHOP_CHANNEL_TXT_SCOPED:
-            await self._openhop_send_channel_txt_scoped(data)
+        if txt_type in (OPENHOP_CHANNEL_TXT_SCOPED, OPENHOP_CHANNEL_TXT_SCOPED_WITH_HASH):
+            await self._openhop_send_channel_txt_scoped(
+                data, with_hash=txt_type == OPENHOP_CHANNEL_TXT_SCOPED_WITH_HASH
+            )
             return
         if txt_type != TXT_TYPE_PLAIN:
             self._write_err(ERR_CODE_UNSUPPORTED_CMD)
@@ -187,7 +195,9 @@ class _MessagingCommandsMixin:
     # Not MeshCore protocol. Kept on command 3 so that a server without them
     # rejects the unknown txt_type from its existing branch, without RF.
 
-    def _openhop_channel_hash_probe(self, data: bytes) -> None:
+    def _openhop_channel_hash_probe(
+        self, data: bytes, marker: bytes = OPENHOP_CHANNEL_HASH_MARKER
+    ) -> None:
         """Read-only hash-receipt capability, bound to this companion identity."""
         if len(data) != 1 + OPENHOP_SCOPE_PROBE_RESERVED_LEN or any(data[1:]):
             self._write_err(ERR_CODE_ILLEGAL_ARG)
@@ -196,9 +206,7 @@ class _MessagingCommandsMixin:
         if not isinstance(public_key, bytes) or len(public_key) != PUB_KEY_SIZE:
             self._write_err(ERR_CODE_BAD_STATE)
             return
-        self._write_frame(
-            bytes([RESP_CODE_OPENHOP_EXTENSION]) + OPENHOP_CHANNEL_HASH_MARKER + public_key
-        )
+        self._write_frame(bytes([RESP_CODE_OPENHOP_EXTENSION]) + marker + public_key)
 
     async def _openhop_send_channel_txt_with_hash(self, data: bytes) -> None:
         """Send once through the ordinary path and return that send's hash."""
@@ -220,6 +228,10 @@ class _MessagingCommandsMixin:
         if not result:
             self._write_err(ERR_CODE_NOT_FOUND)
             return
+        self._write_channel_hash_receipt(result, channel_idx, timestamp)
+
+    def _write_channel_hash_receipt(self, result, channel_idx: int, timestamp: int) -> None:
+        """Reply with this send's hash, or one OK if a legacy bridge has none."""
         packet_hash = getattr(result, "packet_hash", None)
         if (
             not isinstance(packet_hash, (bytes, bytearray))
@@ -254,7 +266,9 @@ class _MessagingCommandsMixin:
             + self.bridge.get_public_key()
         )
 
-    async def _openhop_send_channel_txt_scoped(self, data: bytes) -> None:
+    async def _openhop_send_channel_txt_scoped(
+        self, data: bytes, *, with_hash: bool = False
+    ) -> None:
         """Send one channel text message under a caller-supplied transport key.
 
         Payload after the command byte:
@@ -264,7 +278,8 @@ class _MessagingCommandsMixin:
         the envelope is parsed here: encryption, the ``"<sender>: "`` prefix and
         its firmware-compatible truncation, echo tracking and packet injection
         all stay in the shared send path, so scoped and plain sends differ on
-        the wire in nothing but the route type and transport codes.
+        the wire in nothing but the route type and transport codes. The hash
+        variant changes only the response, leaving the original subtype's OK.
         """
         # Defensive: a conforming client cannot exceed the frame limit, but the
         # cap is what bounds the text and it costs nothing to state it here.
@@ -305,7 +320,7 @@ class _MessagingCommandsMixin:
             self._write_err(ERR_CODE_NOT_FOUND)
             return
         try:
-            ok = await self.bridge.send_channel_message(
+            result = await self.bridge.send_channel_message(
                 channel_idx,
                 text,
                 timestamp=msg_timestamp,
@@ -323,7 +338,12 @@ class _MessagingCommandsMixin:
             self._write_err(ERR_CODE_UNSUPPORTED_CMD)
             return
         # Same failure mapping as command 3, so one client path handles both.
-        self._write_ok() if ok else self._write_err(ERR_CODE_NOT_FOUND)
+        if not result:
+            self._write_err(ERR_CODE_NOT_FOUND)
+        elif with_hash:
+            self._write_channel_hash_receipt(result, channel_idx, msg_timestamp)
+        else:
+            self._write_ok()
 
     async def _cmd_send_channel_data(self, data: bytes) -> None:
         """Handle CMD_SEND_CHANNEL_DATA (62)."""
