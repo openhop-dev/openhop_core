@@ -3205,6 +3205,111 @@ class TestTraceDiagnostics:
             assert "read_ms=2.000" in snapshots[0]
             assert "tx_lock=False tx_buffer_busy=False" in snapshots[0]
 
+    @pytest.mark.parametrize("level", [logging.DEBUG, 5])
+    @pytest.mark.parametrize("dio", [True, False, None])
+    def test_native_dio_trace_reuses_existing_read(
+        self, radio, mock_lora, mock_gpio, caplog, level, dio
+    ):
+        """Diagnostics must not add reads, clear flags or change recheck admission."""
+        loop = SimpleNamespace(is_closed=Mock(return_value=False), call_soon=Mock())
+        radio._event_loop = loop
+        radio._gpio_manager._backend = "periphery"
+        mock_gpio.read_pin.return_value = dio
+        mock_lora.getIrqStatus.return_value = IRQ_PREAMBLE_DETECTED
+
+        with caplog.at_level(level, logger="SX1262_wrapper"):
+            radio._handle_interrupt()
+
+        mock_lora.getIrqStatus.assert_called_once_with()
+        mock_lora.clearIrqStatus.assert_called_once_with(IRQ_PREAMBLE_DETECTED)
+        mock_gpio.read_pin.assert_called_once_with(radio.irq_pin_number)
+        if dio:
+            loop.call_soon.assert_called_once_with(radio._recheck_interrupt, loop, True)
+            assert radio._irq_recheck_loop is loop
+        else:
+            loop.call_soon.assert_not_called()
+            assert radio._irq_recheck_loop is None
+        assert radio._pending_rx_irq_status == IRQ_NONE
+        assert radio._rx_activity_at > 0
+        mock_lora.request.assert_not_called()
+        mock_lora.setStandby.assert_not_called()
+        messages = [
+            r.getMessage() for r in caplog.records if "[IRQ] DIO post-clear" in r.getMessage()
+        ]
+        assert len(messages) == (1 if level == 5 else 0)
+        if messages:
+            assert f"level={dio}" in messages[0]
+            assert f"recheck={bool(dio)}" in messages[0]
+
+    @pytest.mark.parametrize("level", [logging.DEBUG, 5])
+    @pytest.mark.parametrize("backend", ["periphery", "gpiod", "ch341"])
+    def test_zero_irq_dio_trace_does_not_queue_or_retry(
+        self, radio, mock_lora, mock_gpio, caplog, level, backend
+    ):
+        """A zero snapshot stays a single SPI read, even if diagnostic DIO is HIGH."""
+        loop = SimpleNamespace(is_closed=Mock(return_value=False), call_soon=Mock())
+        radio._event_loop = loop
+        radio._gpio_manager._backend = backend
+        mock_gpio.read_pin.return_value = True
+        mock_lora.getIrqStatus.return_value = IRQ_NONE
+
+        with caplog.at_level(level, logger="SX1262_wrapper"):
+            radio._handle_interrupt()
+
+        expected_reads = int(level == 5 and backend == "periphery")
+        assert mock_gpio.read_pin.call_count == expected_reads
+        mock_lora.getIrqStatus.assert_called_once_with()
+        mock_lora.clearIrqStatus.assert_not_called()
+        loop.call_soon.assert_not_called()
+        assert radio._irq_recheck_loop is None
+        assert radio._pending_rx_irq_status == IRQ_NONE
+        assert not radio._rx_done_event.is_set()
+        assert not radio._tx_done_event.is_set()
+        mock_lora.request.assert_not_called()
+        messages = [
+            r.getMessage() for r in caplog.records if "[IRQ] zero snapshot DIO" in r.getMessage()
+        ]
+        assert len(messages) == expected_reads
+        if messages:
+            assert "level=True" in messages[0]
+
+    @pytest.mark.parametrize("backend", ["gpiod", "ch341"])
+    def test_non_native_irq_trace_adds_no_dio_read(
+        self, radio, mock_lora, mock_gpio, caplog, backend
+    ):
+        radio._gpio_manager._backend = backend
+        mock_lora.getIrqStatus.return_value = IRQ_HEADER_ERR
+        with caplog.at_level(5, logger="SX1262_wrapper"):
+            radio._handle_interrupt()
+        mock_lora.getIrqStatus.assert_called_once_with()
+        mock_lora.clearIrqStatus.assert_called_once_with(IRQ_HEADER_ERR)
+        mock_gpio.read_pin.assert_not_called()
+        assert radio._pending_rx_irq_status == IRQ_HEADER_ERR
+        assert radio._rx_done_event.is_set()
+        assert not any("DIO post-clear" in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.parametrize("level", [logging.DEBUG, 5])
+    def test_native_dio_trace_preserves_coalesced_recheck(
+        self, radio, mock_lora, mock_gpio, caplog, level
+    ):
+        loop = SimpleNamespace(is_closed=Mock(return_value=False), call_soon=Mock())
+        radio._event_loop = loop
+        radio._gpio_manager._backend = "periphery"
+        mock_gpio.read_pin.return_value = True
+        mock_lora.getIrqStatus.side_effect = [IRQ_PREAMBLE_DETECTED, IRQ_HEADER_VALID]
+        with caplog.at_level(level, logger="SX1262_wrapper"):
+            radio._handle_interrupt()
+            radio._handle_interrupt()
+        assert mock_lora.getIrqStatus.call_count == 2
+        assert mock_lora.clearIrqStatus.call_args_list == [
+            call(IRQ_PREAMBLE_DETECTED),
+            call(IRQ_HEADER_VALID),
+        ]
+        mock_gpio.read_pin.assert_called_once_with(radio.irq_pin_number)
+        loop.call_soon.assert_called_once_with(radio._recheck_interrupt, loop, True)
+        assert radio._irq_recheck_loop is loop
+        assert radio._rx_header_at > 0
+
 
 class TestLdroConsistency:
     """All modulation paths must agree with the airtime LDRO setting."""

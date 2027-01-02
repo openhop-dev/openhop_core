@@ -397,10 +397,18 @@ class SX1262Radio(LoRaRadio):
             and loop is not None
             and not loop.is_closed()
             and self._irq_recheck_loop is not loop
-            and self._gpio_manager.read_pin(self.irq_pin_number)
         ):
-            loop.call_soon(self._recheck_interrupt, loop, retry_on_error)
-            self._irq_recheck_loop = loop
+            dio_level = self._gpio_manager.read_pin(self.irq_pin_number)
+            if dio_level:
+                loop.call_soon(self._recheck_interrupt, loop, retry_on_error)
+                self._irq_recheck_loop = loop
+            logger.log(
+                TRACE_LEVEL,
+                "[IRQ] DIO post-clear pin=%d level=%s recheck=%s",
+                self.irq_pin_number,
+                dio_level,
+                bool(dio_level),
+            )
 
     def _safe_radio_operation(
         self, operation_name: str, operation_func, success_msg: str = None
@@ -619,6 +627,15 @@ class SX1262Radio(LoRaRadio):
                     self._rx_activity_at,
                     self._rx_header_at,
                 )
+                if irqStat == 0 and getattr(self._gpio_manager, "_backend", None) == "periphery":
+                    # Observe an asserted line paired with a zero SPI snapshot,
+                    # without changing the existing retry/queue behaviour.
+                    logger.log(
+                        TRACE_LEVEL,
+                        "[IRQ] zero snapshot DIO pin=%d level=%s",
+                        self.irq_pin_number,
+                        self._gpio_manager.read_pin(self.irq_pin_number),
+                    )
 
             # Native rising-edge delivery needs another check if a newly raised
             # flag kept DIO high during acknowledgement (Semtech RadioIrqProcess).

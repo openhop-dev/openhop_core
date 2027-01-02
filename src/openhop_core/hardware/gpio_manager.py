@@ -541,15 +541,32 @@ class GPIOPinManager:
                     if gpio.poll(0.5) and not stop_event.is_set():
                         # Consume event from kernel queue to prevent repeated triggers
                         event: EdgeEvent = gpio.read_event()
+                        trace_edge = logger.isEnabledFor(5)
+                        read_mono = time.monotonic() if trace_edge else 0.0
 
                         # Only process rising edges (kernel filters, but verify)
+                        callback = None
                         if event.edge == "rising":
                             callback = self._input_callbacks.get(pin_number)
                             if callback:
                                 callback()
+                        if trace_edge:
+                            logger.log(
+                                5,
+                                "[GPIO] edge pin=%d edge=%s kernel_timestamp=%s "
+                                "read_mono=%.9f callback=%s",
+                                pin_number,
+                                event.edge,
+                                event.timestamp,
+                                read_mono,
+                                callback is not None,
+                            )
 
-                except Exception:
+                except Exception as exc:
                     if not stop_event.is_set():
+                        logger.log(
+                            5, "[GPIO] edge dispatch failed pin=%d error=%r", pin_number, exc
+                        )
                         time.sleep(0.1)  # Brief pause on errors
 
         except Exception as e:
