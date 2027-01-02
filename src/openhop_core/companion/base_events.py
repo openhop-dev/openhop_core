@@ -279,7 +279,7 @@ class _RxEventsMixin:
         max_channels = getattr(self.channels, "max_channels", 40)
         for idx in range(max_channels):
             channel = self.channels.get(idx)
-            if channel is None:
+            if channel is None or not channel.name:  # empty or cleared slot
                 continue
             if derive_channel_hash(channel.secret) == channel_hash:
                 matches.append((idx, channel))
